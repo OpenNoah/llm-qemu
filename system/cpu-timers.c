@@ -240,7 +240,20 @@ static void do_nothing(CPUState *cpu, run_on_cpu_data unused)
 void qemu_timer_notify_cb(void *opaque, QEMUClockType type)
 {
     if (!icount_enabled() || type != QEMU_CLOCK_VIRTUAL) {
-        qemu_notify_event();
+        /*
+         * A timer re-arm only needs to wake the main loop when it is
+         * actually blocked in its poll.  While the main loop is active
+         * (timer callbacks, fd handlers) it recomputes the timer
+         * deadline at the start of the next iteration anyway, and
+         * scheduling the no-op notify bottom half would only cost an
+         * extra immediate-return poll per re-arm (e.g. the OHCI frame
+         * timer re-arms ~1000 times/s at idle).  Only other threads
+         * (e.g. vCPU MMIO) can re-arm while the main loop is blocked,
+         * and those must kick it.
+         */
+        if (qemu_main_loop_in_poll()) {
+            qemu_notify_event();
+        }
         return;
     }
 

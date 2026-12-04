@@ -110,6 +110,19 @@ AioContext *qemu_get_aio_context(void);
  */
 void qemu_notify_event(void);
 
+/**
+ * qemu_main_loop_in_poll:
+ *
+ * Returns true while the main loop thread is blocked in its poll,
+ * i.e. when a deadline change made from another thread (e.g. a vCPU
+ * arming a timer from an MMIO handler) requires a wakeup.
+ *
+ * Caller must hold the BQL.
+ *
+ * Returns: true if the main loop is waiting in its poll
+ */
+bool qemu_main_loop_in_poll(void);
+
 #ifdef _WIN32
 /* return TRUE if no sleep should be done afterwards */
 typedef int PollingFunc(void *opaque);
