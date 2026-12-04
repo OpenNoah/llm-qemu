@@ -1,0 +1,460 @@
+/*
+ * QEMU Qt display driver (QEMU side)
+ *
+ * See qt-bridge.h for the C/C++ split. This file implements:
+ *  - the DisplayChangeListener callbacks (run on the QEMU main-loop
+ *    thread): pixel updates are memcpy'd into a lock-protected
+ *    framebuffer, then Qt events are posted to the GUI thread;
+ *  - the input bridge functions (called from the GUI thread, which
+ *    takes the QEMU global lock and wakes the main loop);
+ *  - the display-backend registration.
+ *
+ * Copyright (c) 2026 OpenNoah
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/qapi-types-ui.h"
+#include "qemu/error-report.h"
+#include "qemu/main-loop.h"
+#include "qemu/module.h"
+#include "system/runstate.h"
+#include "system/runstate-action.h"
+#include "system/system.h"
+#include "ui/console.h"
+#include "ui/input.h"
+#include "ui/kbd-state.h"
+
+#include "qt-bridge.h"
+
+struct qt_console {
+    DisplayChangeListener dcl;
+    QemuConsole *con;
+    DisplayOptions *opts;
+    QKbdState *kbd;
+    DisplaySurface *surface;
+    int idx;
+
+    /* guarded by lock; written by the main-loop thread */
+    QemuMutex lock;
+    /* rows of 0x00RRGGBB pixels (QImage::Format_RGB32 byte layout) */
+    uint32_t *fb;
+    int fb_w;
+    int fb_h;
+    bool have_fb;
+};
+
+static struct qt_console *qt_consoles;
+static int qt_num_outputs;
+
+/* ------------------------------------------------------------------ */
+/* Display change listener (QEMU main-loop thread)                     */
+
+static bool qt_dpy_check_format(DisplayChangeListener *dcl,
+                                pixman_format_code_t format)
+{
+    /*
+     * Pixels are copied verbatim into a QImage::Format_RGB32
+     * (0x00RRGGBB) buffer, so only accept that pixel layout.
+     */
+    return format == PIXMAN_x8r8g8b8;
+}
+
+static void qt_dpy_gfx_switch(DisplayChangeListener *dcl,
+                              DisplaySurface *new_surface)
+{
+    struct qt_console *scon = container_of(dcl, struct qt_console, dcl);
+    int w, h;
+    void *ev;
+
+    scon->surface = new_surface;
+
+    if (!qemu_console_is_graphic(dcl->con)) {
+        return;
+    }
+
+    if (surface_is_placeholder(new_surface) &&
+        qemu_console_get_index(dcl->con)) {
+        /* secondary head with no output: destroy its window */
+        qemu_mutex_lock(&scon->lock);
+        scon->have_fb = false;
+        qemu_mutex_unlock(&scon->lock);
+
+        ev = qt_bridge_event_new(QT_GUI_EVENT_SURFACE_GONE, scon->idx,
+                                 0, 0, 0, 0, NULL, 0);
+        qt_bridge_post_event(ev);
+        return;
+    }
+
+    w = surface_width(new_surface);
+    h = surface_height(new_surface);
+
+    qemu_mutex_lock(&scon->lock);
+    if (scon->fb_w != w || scon->fb_h != h || !scon->have_fb) {
+        uint32_t *nfb = g_malloc0((size_t)w * h * sizeof(uint32_t));
+        int cw = MIN(scon->fb_w, w);
+        int ch = MIN(scon->fb_h, h);
+        int r;
+
+        for (r = 0; r < ch; r++) {
+            memcpy(nfb + (size_t)r * w,
+                   scon->fb + (size_t)r * scon->fb_w,
+                   (size_t)cw * sizeof(uint32_t));
+        }
+        g_free(scon->fb);
+        scon->fb = nfb;
+        scon->fb_w = w;
+        scon->fb_h = h;
+        scon->have_fb = true;
+    }
+    qemu_mutex_unlock(&scon->lock);
+
+    ev = qt_bridge_event_new(QT_GUI_EVENT_SURFACE, scon->idx, w, h,
+                             0, 0, NULL, 0);
+    qt_bridge_post_event(ev);
+}
+
+static void qt_dpy_gfx_update(DisplayChangeListener *dcl,
+                              int x, int y, int w, int h)
+{
+    struct qt_console *scon = container_of(dcl, struct qt_console, dcl);
+    DisplaySurface *surf = scon->surface;
+    uint8_t *src;
+    int stride;
+    void *ev;
+    int end_y, r;
+
+    if (!surf || surface_bytes_per_pixel(surf) != 4) {
+        return;
+    }
+
+    src = surface_data(surf);
+    stride = surface_stride(surf);
+
+    qemu_mutex_lock(&scon->lock);
+    if (scon->have_fb) {
+        end_y = MIN(y + h, scon->fb_h);
+        for (r = y; r < end_y; r++) {
+            int row_w = MIN(w, scon->fb_w - x);
+            if (row_w > 0) {
+                /*
+                 * fb is a uint32_t * so pointer arithmetic already
+                 * scales the pixel offset by 4 bytes; src is a uint8_t *
+                 * and needs the byte offset explicitly.
+                 */
+                memcpy(scon->fb + (size_t)r * scon->fb_w + x,
+                       src + (size_t)r * stride + (size_t)x * 4,
+                       (size_t)row_w * 4);
+            }
+        }
+    }
+    qemu_mutex_unlock(&scon->lock);
+
+    ev = qt_bridge_event_new(QT_GUI_EVENT_UPDATE, scon->idx,
+                             0, 0, 0, 0, NULL, 0);
+    qt_bridge_post_event(ev);
+}
+
+static void qt_dpy_cursor_define(DisplayChangeListener *dcl,
+                                 QEMUCursor *cursor)
+{
+    struct qt_console *scon = container_of(dcl, struct qt_console, dcl);
+    void *ev;
+
+    if (!qemu_console_is_graphic(dcl->con) || !cursor) {
+        return;
+    }
+
+    /* QEMUCursor pixels are 32-bit 0xAARRGGBB (QImage::Format_ARGB32) */
+    ev = qt_bridge_event_new(QT_GUI_EVENT_CURSOR, scon->idx,
+                             cursor->width, cursor->height,
+                             cursor->hot_x, cursor->hot_y,
+                             cursor->data,
+                             (size_t)cursor->width * cursor->height * 4);
+    qt_bridge_post_event(ev);
+}
+
+static const DisplayChangeListenerOps qt_dcl_ops = {
+    .dpy_name             = "qt",
+    .dpy_gfx_update       = qt_dpy_gfx_update,
+    .dpy_gfx_switch       = qt_dpy_gfx_switch,
+    .dpy_gfx_check_format = qt_dpy_check_format,
+    .dpy_cursor_define    = qt_dpy_cursor_define,
+};
+
+/* ------------------------------------------------------------------ */
+/* Bridge: framebuffer (read by the GUI thread)                        */
+
+void qt_bridge_fb_lock(int idx)
+{
+    qemu_mutex_lock(&qt_consoles[idx].lock);
+}
+
+bool qt_bridge_fb_get(int idx, uint32_t *w, uint32_t *h,
+                      const uint32_t **pixels)
+{
+    const struct qt_console *scon = &qt_consoles[idx];
+
+    if (!scon->have_fb || scon->fb_w <= 0 || scon->fb_h <= 0) {
+        return false;
+    }
+    *w = scon->fb_w;
+    *h = scon->fb_h;
+    *pixels = scon->fb;
+    return true;
+}
+
+void qt_bridge_fb_unlock(int idx)
+{
+    qemu_mutex_unlock(&qt_consoles[idx].lock);
+}
+
+/* ------------------------------------------------------------------ */
+/* Bridge: input (called from the GUI thread, takes the BQL)           */
+
+void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
+{
+    struct qt_console *scon = &qt_consoles[idx];
+    QemuConsole *con = scon->con;
+
+    if (qcode < 0) {
+        return;
+    }
+
+    qkbd_state_key_event(scon->kbd, (QKeyCode)qcode, down);
+
+    if (QEMU_IS_TEXT_CONSOLE(con) && down) {
+        QemuTextConsole *s = QEMU_TEXT_CONSOLE(con);
+        if (qcode == Q_KEY_CODE_RET) {
+            qemu_text_console_put_keysym(s, '\n');
+        } else {
+            qemu_text_console_put_qcode(s, qcode, ctrl);
+        }
+    }
+}
+
+/*
+ * The guest's input device decides whether pointer events are absolute
+ * (e.g. the JZ4740 ADC touchscreen) or relative (a mouse). The sequence
+ * mirrors the VNC driver's pointer_event(): absolute axis updates, a
+ * button change, then an event sync that flushes to (legacy) input
+ * handlers. The caller holds the BQL.
+ */
+static void qt_pointer_locked(struct qt_console *scon, int button,
+                              bool down, bool send_button,
+                              int gx, int gy, bool have_pos,
+                              int rel_x, int rel_y)
+{
+    QemuConsole *con = scon->con;
+    int sw, sh;
+
+    if (qemu_input_is_absolute(con)) {
+        sw = surface_width(scon->surface);
+        sh = surface_height(scon->surface);
+        if (have_pos && sw > 0 && sh > 0) {
+            gx = CLAMP(gx, 0, sw - 1);
+            gy = CLAMP(gy, 0, sh - 1);
+            qemu_input_queue_abs(con, INPUT_AXIS_X, gx, 0, sw);
+            qemu_input_queue_abs(con, INPUT_AXIS_Y, gy, 0, sh);
+        }
+    } else {
+        if (rel_x) {
+            qemu_input_queue_rel(con, INPUT_AXIS_X, rel_x);
+        }
+        if (rel_y) {
+            qemu_input_queue_rel(con, INPUT_AXIS_Y, rel_y);
+        }
+    }
+
+    if (send_button && button >= 0) {
+        qemu_input_queue_btn(con, (InputButton)button, down);
+    }
+
+    qemu_input_event_sync();
+}
+
+void qt_bridge_button(int idx, int button, bool down,
+                      int gx, int gy, bool have_pos)
+{
+    struct qt_console *scon = &qt_consoles[idx];
+
+    if (button < 0) {
+        return;
+    }
+    qt_pointer_locked(scon, button, down, true, gx, gy, have_pos, 0, 0);
+}
+
+void qt_bridge_move(int idx, int gx, int gy, bool have_pos,
+                    int rel_x, int rel_y)
+{
+    struct qt_console *scon = &qt_consoles[idx];
+
+    qt_pointer_locked(scon, -1, false, false, gx, gy, have_pos,
+                      rel_x, rel_y);
+}
+
+void qt_bridge_wheel(int idx, int button, int gx, int gy, bool have_pos)
+{
+    struct qt_console *scon = &qt_consoles[idx];
+    QemuConsole *con = scon->con;
+
+    if (button < 0) {
+        return;
+    }
+
+    if (have_pos && qemu_input_is_absolute(con)) {
+        int sw = surface_width(scon->surface);
+        int sh = surface_height(scon->surface);
+        if (sw > 0 && sh > 0) {
+            /*
+             * The legacy input path delivers wheel steps from the
+             * button event with the current axis values, so position
+             * first.
+             */
+            qemu_input_queue_abs(con, INPUT_AXIS_X,
+                                 CLAMP(gx, 0, sw - 1), 0, sw);
+            qemu_input_queue_abs(con, INPUT_AXIS_Y,
+                                 CLAMP(gy, 0, sh - 1), 0, sh);
+        }
+    }
+
+    qemu_input_queue_btn(con, (InputButton)button, true);
+    qemu_input_event_sync();
+}
+
+/* ------------------------------------------------------------------ */
+/* Bridge: misc                                                        */
+
+const char *qt_bridge_guest_name(void)
+{
+    return qemu_name;
+}
+
+const char *qt_bridge_qemu_version(void)
+{
+    return QEMU_VERSION;
+}
+
+bool qt_bridge_window_close_allowed(void)
+{
+    return qt_consoles == NULL ||
+        !qt_consoles[0].opts->has_window_close ||
+        qt_consoles[0].opts->window_close;
+}
+
+void qt_bridge_shutdown(void)
+{
+    shutdown_action = SHUTDOWN_ACTION_POWEROFF;
+    qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+}
+
+/* ------------------------------------------------------------------ */
+/* Display backend registration                                        */
+
+/*
+ * Pump Qt events from the QEMU main loop. The main-loop poll notifier
+ * runs with the BQL held, so the input handlers invoked by
+ * processEvents() already hold the BQL (they must not re-acquire it).
+ */
+static Notifier qt_pump_notifier;
+
+static void qt_main_loop_poll(Notifier *n, void *opaque)
+{
+    MainLoopPoll *mlpoll = opaque;
+
+    if (mlpoll->state == MAIN_LOOP_POLL_OK) {
+        qt_bridge_pump();
+    }
+}
+
+static void qt_display_cleanup(void)
+{
+    int i;
+
+    main_loop_poll_remove_notifier(&qt_pump_notifier);
+    qt_bridge_gui_stop();
+
+    for (i = 0; i < qt_num_outputs; i++) {
+        qkbd_state_free(qt_consoles[i].kbd);
+        qemu_mutex_destroy(&qt_consoles[i].lock);
+        g_free(qt_consoles[i].fb);
+    }
+    g_free(qt_consoles);
+    qt_consoles = NULL;
+    qt_num_outputs = 0;
+}
+
+static void qt_display_early_init(DisplayOptions *o)
+{
+    assert(o->type == DISPLAY_TYPE_QT);
+}
+
+static void qt_display_init(DisplayState *ds, DisplayOptions *o)
+{
+    int i;
+
+    assert(o->type == DISPLAY_TYPE_QT);
+
+    for (i = 0; qemu_console_lookup_by_index(i); i++) {
+    }
+    qt_num_outputs = i;
+    if (qt_num_outputs == 0) {
+        return;
+    }
+
+    /*
+     * Create the Qt application on the main thread; it must exist
+     * before the listeners are registered, because registration posts
+     * events to it.
+     */
+    qt_bridge_gui_start();
+
+    qt_consoles = g_new0(struct qt_console, qt_num_outputs);
+    for (i = 0; i < qt_num_outputs; i++) {
+        struct qt_console *scon = &qt_consoles[i];
+        scon->idx = i;
+        scon->con = qemu_console_lookup_by_index(i);
+        scon->opts = o;
+        qemu_mutex_init(&scon->lock);
+        scon->kbd = qkbd_state_init(scon->con);
+        scon->dcl.ops = &qt_dcl_ops;
+        scon->dcl.con = scon->con;
+        register_displaychangelistener(&scon->dcl);
+    }
+
+    /* pump Qt events from the main loop (display + input, main thread) */
+    qt_pump_notifier.notify = qt_main_loop_poll;
+    main_loop_poll_add_notifier(&qt_pump_notifier);
+
+    atexit(qt_display_cleanup);
+}
+
+static QemuDisplay qemu_display_qt = {
+    .type       = DISPLAY_TYPE_QT,
+    .early_init = qt_display_early_init,
+    .init       = qt_display_init,
+};
+
+static void register_qt_display(void)
+{
+    qemu_display_register(&qemu_display_qt);
+}
+
+type_init(register_qt_display);

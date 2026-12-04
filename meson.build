@@ -1961,6 +1961,27 @@ endif
 
 x11 = dependency('x11', method: 'pkg-config', required: gtkx11.found())
 
+qt = not_found
+if get_option('qt').auto() or have_system
+  qt = dependency('Qt6Widgets', method: 'pkg-config',
+                  required: get_option('qt'))
+  if qt.found() and not enable_cpp
+    if add_languages('cpp', required: false, native: false)
+      enable_cpp = true
+      all_languages += ['cpp']
+      cxx = meson.get_compiler('cpp')
+    elif get_option('qt').enabled()
+      error('Qt support requires a C++ compiler')
+    endif
+  endif
+  if qt.found()
+    # The Qt backend is C++, but its objects reach the emulator through
+    # the (static) source sets, so meson does not add the C++ standard
+    # library to the link line on its own.
+    emulator_link_args += ['-lstdc++']
+  endif
+endif
+
 png = not_found
 if get_option('png').allowed() and have_system
    png = dependency('libpng', version: '>=1.6.34', required: get_option('png'),
@@ -2503,6 +2524,7 @@ config_host_data.set('CONFIG_RELOCATABLE', get_option('relocatable'))
 config_host_data.set('CONFIG_SAFESTACK', get_option('safe_stack'))
 config_host_data.set('CONFIG_SDL', sdl.found())
 config_host_data.set('CONFIG_SDL_IMAGE', sdl_image.found())
+config_host_data.set('CONFIG_QT', qt.found())
 config_host_data.set('CONFIG_SECCOMP', seccomp.found())
 if seccomp.found()
   config_host_data.set('CONFIG_SECCOMP_SYSRAWRC', seccomp_has_sysrawrc)
@@ -4888,6 +4910,7 @@ if host_os == 'darwin'
 endif
 summary_info += {'D-Bus display':     dbus_display}
 summary_info += {'SDL support':       sdl}
+summary_info += {'Qt support':        qt}
 summary_info += {'SDL image support': sdl_image}
 summary_info += {'GTK support':       gtk}
 summary_info += {'pixman':            pixman}
