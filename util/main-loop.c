@@ -135,6 +135,19 @@ static int qemu_signal_init(Error **errp)
 static AioContext *qemu_aio_context;
 static QEMUBH *qemu_notify_bh;
 
+/*
+ * True while the main loop thread is blocked in the poll of
+ * os_host_main_loop_wait().  Written only by the main loop thread while
+ * holding the BQL; readers hold the BQL as well (e.g. vCPU threads
+ * arming timers from MMIO handlers), so no atomic access is needed.
+ */
+static bool main_loop_in_poll;
+
+bool qemu_main_loop_in_poll(void)
+{
+    return main_loop_in_poll;
+}
+
 static void notify_event_cb(void *opaque)
 {
     /* No need to do anything; this bottom half is only used to
@@ -304,6 +317,7 @@ static int os_host_main_loop_wait(int64_t timeout)
 
     glib_pollfds_fill(&timeout);
 
+    main_loop_in_poll = true;
     bql_unlock();
     replay_mutex_unlock();
 
@@ -311,6 +325,7 @@ static int os_host_main_loop_wait(int64_t timeout)
 
     replay_mutex_lock();
     bql_lock();
+    main_loop_in_poll = false;
 
     glib_pollfds_poll();
 
@@ -519,6 +534,7 @@ static int os_host_main_loop_wait(int64_t timeout)
 
     poll_timeout_ns = qemu_soonest_timeout(poll_timeout_ns, timeout);
 
+    main_loop_in_poll = true;
     bql_unlock();
 
     replay_mutex_unlock();
@@ -528,6 +544,7 @@ static int os_host_main_loop_wait(int64_t timeout)
     replay_mutex_lock();
 
     bql_lock();
+    main_loop_in_poll = false;
     if (g_poll_ret > 0) {
         for (i = 0; i < w->num; i++) {
             w->revents[i] = poll_fds[n_poll_fds + i].revents;
