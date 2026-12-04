@@ -178,6 +178,7 @@ if qt.found()
   qt_ss.add(qt, pixman, glib, files(
     'qt-display.c',
     'qt-gui.cpp',
+    'qt-guest-frame.cpp',
   ))
   ui_modules += {'qt' : qt_ss}
 endif

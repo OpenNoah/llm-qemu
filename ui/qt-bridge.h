@@ -1,15 +1,21 @@
 /*
  * QEMU Qt display driver: C <-> C++ bridge
  *
- * The Qt display backend is split in two files:
+ * The Qt display backend is split in three files:
  *
  *  - ui/qt-display.c  the QEMU side: the DisplayChangeListener
  *    callbacks (run on the QEMU main-loop thread), the per-console
  *    framebuffer, the input and the backend registration.
  *
  *  - ui/qt-gui.cpp    the Qt side: the QApplication (created on the QEMU
- *    main thread and pumped from the main loop, see qt_bridge_pump), the
- *    window(s), painting and Qt input event mapping.
+ *    main thread and pumped from the main loop, see qt_bridge_pump),
+ *    the window(s): lifecycle, exit button, event routing.
+ *
+ *  - ui/qt-guest-frame.{h,cpp}
+ *                     the QtGuestFrame child widget that draws the
+ *    guest's framebuffer and owns all guest input (keyboard, pointer,
+ *    wheel) (kept out of qt-gui.cpp so the main window code stays
+ *    clean).
  *
  * QEMU's public headers are C23 and cannot be included from C++
  * (qom/object.h uses "class" and "typename" as identifiers), so all
@@ -57,7 +63,6 @@ enum {
     QT_GUI_EVENT_SURFACE = 1,   /* w/h: create or resize the window */
     QT_GUI_EVENT_SURFACE_GONE,  /* destroy the window */
     QT_GUI_EVENT_UPDATE,        /* repaint */
-    QT_GUI_EVENT_CURSOR,        /* w/h: bitmap size, x/y: hot spot, data */
 };
 
 /*
@@ -97,8 +102,8 @@ bool qt_bridge_window_close_allowed(void);
 
 /*
  * Events (implemented in qt-gui.cpp). @type is one of the
- * QT_GUI_EVENT_* ids; @data/@data_len carry the cursor bitmap for
- * QT_GUI_EVENT_CURSOR.
+ * QT_GUI_EVENT_* ids. @data/@data_len are currently unused (kept for
+ * event-size stability).
  */
 void *qt_bridge_event_new(int type, int idx, int w, int h, int x, int y,
                           const void *data, size_t data_len);

@@ -177,31 +177,11 @@ static void qt_dpy_gfx_update(DisplayChangeListener *dcl,
     qt_bridge_post_event(ev);
 }
 
-static void qt_dpy_cursor_define(DisplayChangeListener *dcl,
-                                 QEMUCursor *cursor)
-{
-    struct qt_console *scon = container_of(dcl, struct qt_console, dcl);
-    void *ev;
-
-    if (!qemu_console_is_graphic(dcl->con) || !cursor) {
-        return;
-    }
-
-    /* QEMUCursor pixels are 32-bit 0xAARRGGBB (QImage::Format_ARGB32) */
-    ev = qt_bridge_event_new(QT_GUI_EVENT_CURSOR, scon->idx,
-                             cursor->width, cursor->height,
-                             cursor->hot_x, cursor->hot_y,
-                             cursor->data,
-                             (size_t)cursor->width * cursor->height * 4);
-    qt_bridge_post_event(ev);
-}
-
 static const DisplayChangeListenerOps qt_dcl_ops = {
     .dpy_name             = "qt",
     .dpy_gfx_update       = qt_dpy_gfx_update,
     .dpy_gfx_switch       = qt_dpy_gfx_switch,
     .dpy_gfx_check_format = qt_dpy_check_format,
-    .dpy_cursor_define    = qt_dpy_cursor_define,
 };
 
 /* ------------------------------------------------------------------ */
