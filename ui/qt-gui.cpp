@@ -149,6 +149,13 @@ public:
                      int hot_y);
 
     /*
+     * Mark a (guest-coordinate) framebuffer region dirty: maps it
+     * through the letterbox into window coordinates and schedules a
+     * partial repaint of exactly that area.
+     */
+    void updateRegion(int gw, int gh, int x, int y);
+
+    /*
      * Diagnostic (QEMU_QT_SELFTEST): tap the center of the image
      * through the real input bridge, to exercise the Qt -> QEMU
      * pointer path end to end.
@@ -162,7 +169,7 @@ public:
     void exit_test_click();
 
 protected:
-    void paintEvent(QPaintEvent *) override;
+    void paintEvent(QPaintEvent *ev) override;
     void keyPressEvent(QKeyEvent *) override;
     void keyReleaseEvent(QKeyEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
@@ -402,7 +409,7 @@ static void qt_dump_frame(const QImage &img, int idx)
                .arg(QString::number(count++).rightJustified(3, '0')));
 }
 
-void QtDisplayWindow::paintEvent(QPaintEvent *)
+void QtDisplayWindow::paintEvent(QPaintEvent *ev)
 {
     QImage img;
     {
@@ -424,20 +431,99 @@ void QtDisplayWindow::paintEvent(QPaintEvent *)
     qt_dump_frame(img, idx);
 
     QPainter p(this);
+    /*
+     * Only the dirty region is repainted (updateRegion() maps the
+     * guest's changed rows through the letterbox). The dark fill
+     * covers letterbox margins (so an oversized window does not show
+     * the widget's theme background) and the image area before the
+     * image is drawn over it. The window frame itself is the
+     * compositor's: native mutter frame on X11, CSD on Wayland — see
+     * kImageBorder.
+     */
+    QRegion dirty = ev->region();
+    for (int i = 0; i < dirty.rectCount(); i++) {
+        p.fillRect(dirty.rects()[i], QColor(0x10, 0x10, 0x10));
+    }
     if (img.isNull()) {
-        p.fillRect(rect(), QColor(0x10, 0x10, 0x10));
         return;
     }
-    /*
-     * Paint the letterbox margins dark (so an oversized window does
-     * not show the widget's theme background). The window frame itself
-     * is the compositor's: native mutter frame on X11, CSD on Wayland
-     * — see kImageBorder.
-     */
-    p.fillRect(rect(), QColor(0x10, 0x10, 0x10));
+
     QRect ir = image_rect(QSize(img.width(), img.height()));
+    if (ir.width() <= 0 || ir.height() <= 0) {
+        return;
+    }
+    dirty = dirty.intersected(QRegion(ir));
+    if (dirty.isNull()) {
+        return;
+    }
+
     p.setRenderHint(QPainter::SmoothPixmapTransform, false);
-    p.drawImage(ir, img);
+    if (dirty.rectCount() == 1 && dirty.rects()[0] == ir) {
+        /* whole image area is dirty: single full draw (fast path) */
+        p.drawImage(ir, img);
+        return;
+    }
+
+    /*
+     * Per-rect partial repaint: map each window rect back to guest
+     * coordinates (with a 1 px margin for the integer scaling in
+     * both directions), then draw that guest sub-rect at the mapped
+     * window position. drawImage() with a source sub-rect scales
+     * nearest-neighbor (SmoothPixmapTransform is off), matching the
+     * full-frame mapping.
+     */
+    for (int i = 0; i < dirty.rectCount(); i++) {
+        QRect wr = dirty.rects()[i];
+        int gx  = (wr.x() - ir.x()) * img.width() / ir.width() - 1;
+        int gy  = (wr.y() - ir.y()) * img.height() / ir.height() - 1;
+        int gx2 = (wr.right() - ir.x()) * img.width() / ir.width() + 1;
+        int gy2 = (wr.bottom() - ir.y()) * img.height() / ir.height() + 1;
+        QRect gr(gx, gy, gx2 - gx + 1, gy2 - gy + 1);
+        gr = gr.intersected(QRect(0, 0, img.width(), img.height()));
+        if (gr.isNull()) {
+            continue;
+        }
+        int wx  = ir.x() + gr.x() * ir.width() / img.width();
+        int wy  = ir.y() + gr.y() * ir.height() / img.height();
+        int wx2 = ir.x() + (gr.right() + 1) * ir.width() / img.width();
+        int wy2 = ir.y() + (gr.bottom() + 1) * ir.height() / img.height();
+        p.drawImage(QRect(wx, wy, wx2 - wx, wy2 - wy), img, gr);
+    }
+}
+
+void QtDisplayWindow::updateRegion(int gw, int gh, int x, int y)
+{
+    uint32_t w, h;
+    const uint32_t *px;
+
+    qt_bridge_fb_lock(idx);
+    bool have = qt_bridge_fb_get(idx, &w, &h, &px);
+    qt_bridge_fb_unlock(idx);
+
+    if (!have) {
+        update();
+        return;
+    }
+    /* full-frame update (e.g. right after a resize): repaint all */
+    if (x <= 0 && y <= 0 && gw >= (int)w && gh >= (int)h) {
+        update();
+        return;
+    }
+
+    QRect ir = image_rect(QSize((int)w, (int)h));
+    if (ir.width() <= 0 || ir.height() <= 0) {
+        update();
+        return;
+    }
+    int rx = ir.x() + (int64_t)x * ir.width() / w;
+    int ry = ir.y() + (int64_t)y * ir.height() / h;
+    int rw = (int64_t)gw * ir.width() / w + 1;
+    int rh = (int64_t)gh * ir.height() / h + 1;
+    QRect r(rx, ry, rw, rh);
+    r = r.intersected(rect());
+    if (!r.isNull()) {
+        update(r);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -693,7 +779,7 @@ bool QtGuiController::event(QEvent *e)
         break;
     case QT_GUI_EVENT_UPDATE:
         if (QtDisplayWindow *win = windows.value(ev->idx)) {
-            win->update();
+            win->updateRegion(ev->w, ev->h, ev->x, ev->y);
         }
         break;
     case QT_GUI_EVENT_CURSOR:

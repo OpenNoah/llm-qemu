@@ -167,8 +167,13 @@ static void qt_dpy_gfx_update(DisplayChangeListener *dcl,
     }
     qemu_mutex_unlock(&scon->lock);
 
+    /*
+     * Forward the dirty region (guest coordinates) so the window
+     * repaints only what changed; the display backend's dpy_refresh
+     * coalescing still applies as usual.
+     */
     ev = qt_bridge_event_new(QT_GUI_EVENT_UPDATE, scon->idx,
-                             0, 0, 0, 0, NULL, 0);
+                             w, h, x, y, NULL, 0);
     qt_bridge_post_event(ev);
 }
 
