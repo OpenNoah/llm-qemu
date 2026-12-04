@@ -315,6 +315,37 @@ static void ingenic_lcd_update_display(void *opaque)
     for (int y = 0; y < s->yres; y++)
         ingenic_lcd_draw_row(s, y, dst, dst_stride, dst_bpp, dma);
 
+    // Report only the rows that actually changed (the guest software
+    // updates the framebuffer in place; most ticks redraw an identical
+    // frame). Interrupts still fire every tick as before.
+    {
+        uint8_t *sh = s->frame_shadow;
+        if (sh == NULL || s->shadow_stride != (size_t)dst_stride) {
+            g_free(s->frame_shadow);
+            s->frame_shadow = g_malloc((size_t)dst_stride * s->yres);
+            s->shadow_stride = dst_stride;
+            sh = s->frame_shadow;
+        }
+
+        int y0 = -1, y1 = -1;
+        for (int y = 0; y < s->yres; y++) {
+            uint8_t *drow = dst + (size_t)y * dst_stride;
+            uint8_t *srow = sh + (size_t)y * dst_stride;
+            if (memcmp(drow, srow, (size_t)s->xres * 4) != 0) {
+                if (y0 < 0)
+                    y0 = y;
+                y1 = y;
+            }
+        }
+
+        if (y0 >= 0) {
+            memcpy(sh + (size_t)y0 * dst_stride,
+                   dst + (size_t)y0 * dst_stride,
+                   (size_t)(y1 - y0 + 1) * dst_stride);
+            dpy_gfx_update(s->con, 0, y0, s->xres, y1 - y0 + 1);
+        }
+    }
+
     for (uint32_t idma = 0; idma < num_dma; idma++) {
         memory_region_unref(dma[idma].mem.mr);
 
@@ -324,8 +355,6 @@ static void ingenic_lcd_update_display(void *opaque)
             ingenic_lcd_update_irq(s);
         }
     }
-
-    dpy_gfx_update(s->con, 0, 0, s->xres, s->yres);
 }
 
 static const GraphicHwOps fb_ops = {

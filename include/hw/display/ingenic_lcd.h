@@ -55,6 +55,11 @@ typedef struct IngenicLcd
     uint16_t palette[256];
     bool field;
 
+    // Shadow copy of the last displayed frame (console surface),
+    // used to report only the rows that actually changed.
+    uint8_t *frame_shadow;
+    size_t shadow_stride;
+
     // Registers
     uint32_t lcdcfg;
     uint32_t lcdvsync;

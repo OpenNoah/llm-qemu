@@ -136,6 +136,11 @@ static void tmr_schedule(IngenicTcuTimerCommon *tmr)
         tmr_enable(tmr, false);
         return;
     }
+    if (tmr->clk_period == 0) {
+        // Clock not configured yet; nothing to schedule
+        timer_del(&tmr->qts);
+        return;
+    }
     uint32_t half = tmr->comp;
     uint32_t count = tmr->cnt;
     // Find the next event
@@ -143,15 +148,35 @@ static void tmr_schedule(IngenicTcuTimerCommon *tmr)
     uint32_t next_full = (full + (wrap - count - 1)) % wrap;
     uint32_t next_half = (half + (wrap - count - 1)) % wrap;
 
-    uint32_t delta_ticks = MIN(next_half, next_full) + 1;
-    // Convert to timer interval
-    // To avoid wrapping, limit maximum delta_ticks to 1 sec
+    // To avoid wrapping, limit the wake-up to 1 sec
     uint64_t max_ticks = CLOCK_PERIOD_1SEC / tmr->clk_period;
-    uint64_t target_ticks = tmr->clk_ticks + MIN(delta_ticks, max_ticks);
+
+    // The timer only needs to wake the main loop for events that are
+    // visible to the guest, i.e. matches that set a flag whose IRQ is not
+    // masked. While every IRQ on this channel is masked no event is
+    // observable (the guest can only see counter/flags through reads,
+    // which recompute the state from the clock), so defer the wake-up to
+    // the 1 s refresh to keep the counter, flags and the qts_start_ns
+    // wrap bounded. Mask changes re-arm via tmr_update_cnt/tmr_schedule.
+    IngenicTcu *s = tmr->tcu;
+    bool full_wakes = (tmr->irq_top_mask & ~s->tcu.tmr) != 0;
+    bool half_wakes = (tmr->irq_comp_mask & ~s->tcu.tmr) != 0;
+    uint64_t wake_ticks;
+    if (full_wakes && half_wakes)
+        wake_ticks = MIN((uint64_t)next_full, (uint64_t)next_half) + 1;
+    else if (full_wakes)
+        wake_ticks = (uint64_t)next_full + 1;
+    else if (half_wakes)
+        wake_ticks = (uint64_t)next_half + 1;
+    else
+        wake_ticks = max_ticks;
+
+    uint64_t target_ticks = tmr->clk_ticks + MIN(wake_ticks, max_ticks);
     uint64_t target_ns = tmr->qts_start_ns +
-                         target_ticks * tmr->clk_period / CLOCK_PERIOD_FROM_NS(1);
+        (uint64_t)((__uint128_t)target_ticks * tmr->clk_period /
+                   CLOCK_PERIOD_FROM_NS(1));
     timer_mod_anticipate_ns(&tmr->qts, target_ns);
-    trace_ingenic_tcu_schedule(count, half, full, delta_ticks, target_ns);
+    trace_ingenic_tcu_schedule(count, half, full, wake_ticks, target_ns);
 }
 
 static void tmr_update_cnt(IngenicTcuTimerCommon *tmr)
@@ -161,34 +186,47 @@ static void tmr_update_cnt(IngenicTcuTimerCommon *tmr)
         // Timer is running, update from current time
         int64_t now_ns = qemu_clock_get_ns(CLOCK_TYPE);
         int64_t delta_ns = now_ns - tmr->qts_start_ns;
+        if (delta_ns < 0)
+            delta_ns = 0;   // host clock went backwards
         // To avoid wrapping around in calculations, advance starting ns time
         if (delta_ns >= 1000000000) {
             uint64_t inc_ticks = tmr->clk_ticks;
             tmr->clk_ticks = 0;
             int64_t before = tmr->qts_start_ns;
-            tmr->qts_start_ns += inc_ticks * tmr->clk_period / CLOCK_PERIOD_FROM_NS(1);
+            // 128-bit: a long stall can accumulate more than 2^64 in the
+            // product (e.g. 12 MHz x a few seconds)
+            tmr->qts_start_ns += (uint64_t)((__uint128_t)inc_ticks * tmr->clk_period /
+                                            CLOCK_PERIOD_FROM_NS(1));
             delta_ns = now_ns - tmr->qts_start_ns;
+            if (delta_ns < 0)
+                delta_ns = 0;
             trace_ingenic_tcu_wrap(before, tmr->qts_start_ns, delta_ns, inc_ticks);
         }
         delta_ticks = delta_ns * CLOCK_PERIOD_FROM_NS(1) / tmr->clk_period - tmr->clk_ticks;
-        //qemu_log("%s: now_ns %"PRIu64" delta_ns %"PRIu64"\n", __func__, now_ns, delta_ns);
         tmr->clk_ticks += delta_ticks;
     }
-    //qemu_log("%s: delta_ticks %"PRIu64"\n", __func__, delta_ticks);
 
     uint32_t irq_mask = 0;
-    for (;;) {
-        // HALF match
+    if (tmr->top == 0) {
+        // Timer is not ticking; only flag matches on the current count
         if (tmr->comp == tmr->cnt)
             irq_mask |= tmr->irq_comp_mask;
-        // FULL match
         if (tmr->top == tmr->cnt)
             irq_mask |= tmr->irq_top_mask;
-        // Update clock & timer counter
-        if (delta_ticks--)
-            tmr->cnt = tmr->top == tmr->cnt ? 0 : tmr->cnt + 1;
-        else
-            break;
+    } else {
+        // Advance the counter across the whole delta at once. A match value
+        // is reached if it lies at, or within delta_ticks after, the current
+        // count on the (top + 1) wide ring. A comp above top is unreachable.
+        uint64_t ring = (uint64_t)tmr->top + 1;
+        uint32_t off_full = (uint32_t)(((uint64_t)tmr->top + ring - tmr->cnt) % ring);
+        if (off_full <= delta_ticks)
+            irq_mask |= tmr->irq_top_mask;
+        if ((uint64_t)tmr->comp < ring) {
+            uint32_t off_half = (uint32_t)(((uint64_t)tmr->comp + ring - tmr->cnt) % ring);
+            if (off_half <= delta_ticks)
+                irq_mask |= tmr->irq_comp_mask;
+        }
+        tmr->cnt = (uint32_t)((tmr->cnt + delta_ticks) % ring);
     }
 
     if (irq_mask) {
@@ -196,6 +234,25 @@ static void tmr_update_cnt(IngenicTcuTimerCommon *tmr)
         s->tcu.tfr |= irq_mask;
         update_irq(s);
     }
+}
+
+// Re-evaluate all channels after the IRQ mask changed: catch up the
+// counters/flags, re-arm the wake-ups at the next unmasked event and
+// refresh the IRQ lines
+static void tmr_rearm_all(IngenicTcu *s)
+{
+    for (int i = 0; i < INGENIC_TCU_MAX_TIMERS; i++) {
+        IngenicTcuTimerCommon *t = &s->tcu.timer[i].tmr;
+        if (t->enabled) {
+            tmr_update_cnt(t);
+            tmr_schedule(t);
+        }
+    }
+    if (s->ost.tmr.enabled) {
+        tmr_update_cnt(&s->ost.tmr);
+        tmr_schedule(&s->ost.tmr);
+    }
+    update_irq(s);
 }
 
 static void tmr_cb(void *opaque)
@@ -306,6 +363,14 @@ static uint64_t ingenic_tcu_read(void *opaque, hwaddr addr, unsigned size)
             data = s->tcu.tsr;
             break;
         case REG_TFR:
+            // While a channel's IRQs are masked its wake-up is deferred, so
+            // catch up enabled channels before returning the flags
+            for (int i = 0; i < INGENIC_TCU_MAX_TIMERS; i++) {
+                if (s->tcu.timer[i].tmr.enabled)
+                    tmr_update_cnt(&s->tcu.timer[i].tmr);
+            }
+            if (s->ost.tmr.enabled)
+                tmr_update_cnt(&s->ost.tmr);
             data = s->tcu.tfr;
             break;
         case REG_TFSR:
@@ -390,14 +455,17 @@ static void ingenic_tcu_write(void *opaque, hwaddr addr, uint64_t data, unsigned
                 s->tcu.tmr |= data & 0x003f803f;
             else
                 s->tcu.tmr |= data & 0x00ff80ff;
+            // A pending (masked) flag may now raise an IRQ, or a deferred
+            // wake-up may need to move to the next unmasked event
+            tmr_rearm_all(s);
             break;
         case REG_TMCR:
             if (s->model >= 0x4750)
                 s->tcu.tmr &= ~data & 0x003f803f;
             else
                 s->tcu.tmr &= ~data & 0x00ff80ff;
+            tmr_rearm_all(s);
             break;
-
         case REG_OSTDR:
             s->ost.tmr.comp = data;
             if (!(s->ost.tcsr & BIT(15)))
