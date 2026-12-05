@@ -9012,6 +9012,91 @@ ssize_t do_guest_readlink(const char *pathname, char *buf, size_t bufsiz)
     return ret;
 }
 
+/* True if @host_path is a target-architecture ELF binary.  The guest
+ * execve trap relaunches those with ourselves (see do_execv): the
+ * host kernel cannot exec them without binfmt_misc, and even with it
+ * a re-entered qemu would lose the -L prefix and options. */
+static bool qemu_is_target_elf(const char *host_path)
+{
+    unsigned char h[64];
+    int fd = open(host_path, O_RDONLY);
+    ssize_t n;
+    uint16_t machine;
+
+    if (fd < 0) {
+        return false;
+    }
+    n = read(fd, h, sizeof(h));
+    close(fd);
+    if (n < (ssize_t)sizeof(h)) {
+        return false;
+    }
+    if (memcmp(h, "\177ELF", 4) != 0) {
+        return false;
+    }
+    if (h[4] != (TARGET_ABI_BITS == 64 ? 2 : 1)) {
+        return false;
+    }
+#if TARGET_BIG_ENDIAN
+    if (h[5] != 2) {
+        return false;
+    }
+    machine = h[18] << 8 | h[19];
+#else
+    if (h[5] != 1) {
+        return false;
+    }
+    machine = h[18] | h[19] << 8;
+#endif
+    return machine == 8; /* EM_MIPS */
+}
+
+/* If @host_path is a "#!" script, return a copy of its interpreter
+ * token (a guest pathname); NULL otherwise. */
+static char *qemu_script_interp(const char *host_path)
+{
+    unsigned char h[128];
+    int fd = open(host_path, O_RDONLY);
+    ssize_t n;
+    char *line, *tok;
+
+    if (fd < 0) {
+        return NULL;
+    }
+    n = read(fd, h, sizeof(h) - 1);
+    close(fd);
+    if (n < 2 || memcmp(h, "#!", 2) != 0) {
+        return NULL;
+    }
+    for (ssize_t i = 2; i < n; i++) {
+        if (h[i] == '\n') {
+            n = i;
+            break;
+        }
+    }
+    h[n] = '\0';
+    line = g_strdup((char *)h + 2);
+    tok = line;
+    while (*tok == ' ' || *tok == '\t') {
+        tok++;
+    }
+    char *end = tok;
+    while (*end && *end != ' ' && *end != '\t') {
+        end++;
+    }
+    if (end == tok) {
+        g_free(line);
+        return NULL;
+    }
+    *end = '\0';
+    char *interp = g_strdup(tok);
+    g_free(line);
+    return interp;
+}
+
+extern char **qemu_reexec_argv;
+extern int qemu_reexec_optind;
+
 static int do_execv(CPUArchState *cpu_env, int dirfd,
                     abi_long pathname, abi_long guest_argp,
                     abi_long guest_envp, int flags, bool is_execveat)
@@ -9102,6 +9187,69 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
     if (is_proc_myself(p, "exe")) {
         exe = exec_path;
     }
+
+    /* Guest execve trap: relaunch target-architecture binaries (and
+     * #! scripts interpreted by one) with ourselves rather than
+     * passing them to the host kernel, which cannot exec them without
+     * binfmt_misc (and a binfmt re-entry would lose the -L prefix and
+     * options).  The fresh process is the same qemu with the same
+     * command line (options preserved via qemu_reexec_argv) aimed at
+     * the guest pathname; the guest's argv/envp become the new qemu's
+     * command line and environment, so the guest sees a normal
+     * execve().  Only absolute pathnames are trapped; everything else
+     * falls through to the legacy pass-through below. */
+    if (qemu_reexec_argv && ((const char *)p)[0] == '/') {
+        char **nargv = NULL;
+        int n0 = qemu_reexec_optind;
+        int i;
+
+        /* The fresh qemu's program argument is a *host* path (the
+         * prefix is not applied to the command-line program, by
+         * design): hand it the redirected @exe, while the guest's
+         * own argv comes over unchanged. */
+        if (qemu_is_target_elf(exe)) {
+            nargv = g_new0(char *, n0 + argc + 1);
+            for (i = 0; i < n0; i++) {
+                nargv[i] = qemu_reexec_argv[i];
+            }
+            nargv[n0] = (char *)exe;
+            for (i = 0; i < argc; i++) {
+                nargv[n0 + 1 + i] = argp[i];
+            }
+        } else {
+            char *interp = qemu_script_interp(exe);
+
+            if (interp) {
+                /* path() results are cached: never freed. */
+                const char *host_interp = path(interp);
+
+                if (qemu_is_target_elf(host_interp)) {
+                    /* program: the interpreter; guest argv:
+                     * [interp, script, ...rest] */
+                    nargv = g_new0(char *, n0 + argc + 2);
+                    for (i = 0; i < n0; i++) {
+                        nargv[i] = qemu_reexec_argv[i];
+                    }
+                    nargv[n0] = (char *)host_interp;
+                    nargv[n0 + 1] = interp;
+                    nargv[n0 + 2] = (char *)p;
+                    for (i = 1; i < argc; i++) {
+                        nargv[n0 + 2 + i] = argp[i];
+                    }
+                }
+                g_free(interp);
+            }
+        }
+        if (nargv) {
+            fprintf(stderr, "qemu: execve trap: relaunching '%s' "
+                            "with %s\n", (const char *)p,
+                    qemu_reexec_argv[0]);
+            execve("/proc/self/exe", nargv, envp);
+            /* execve failed: fall back to the pass-through below. */
+            g_free(nargv);
+        }
+    }
+
     ret = is_execveat
         ? safe_execveat(dirfd, exe, argp, envp, flags)
         : safe_execve(exe, argp, envp);

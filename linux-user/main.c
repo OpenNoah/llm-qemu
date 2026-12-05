@@ -69,6 +69,12 @@
 
 char *exec_path;
 char real_exec_path[PATH_MAX];
+/* The qemu command line as launched (argv[0..optind-1], i.e. the
+ * options plus argv[0]), recorded for the guest-execve trap in
+ * syscall.c, which relaunches target-architecture binaries with
+ * ourselves instead of passing them to the host kernel. */
+char **qemu_reexec_argv;
+int qemu_reexec_optind;
 
 static bool opt_one_insn_per_tb;
 static unsigned long opt_tb_size;
@@ -676,6 +682,8 @@ static int parse_args(int argc, char **argv)
         exit(EXIT_FAILURE);
     }
 
+    qemu_reexec_argv = argv;
+    qemu_reexec_optind = optind;
     exec_path = argv[optind];
 
     return optind;
