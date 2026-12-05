@@ -811,6 +811,19 @@ static void qte_win_recompute(void)
                         (int)QTE_GET32(alloc[r] + 8), (int)QTE_GET32(alloc[r] + 12));
             }
             fprintf(stderr, "\n");
+            fprintf(stderr, "qemu: QTE dummy:   stack:");
+            for (int w = 0; w < qte_nwins; w++) {
+                fprintf(stderr, " [%d n=%d", qte_wins[w].id, qte_wins[w].nrects);
+                for (int r = 0; r < qte_wins[w].nrects; r++) {
+                    fprintf(stderr, " (%d,%d,%d,%d)",
+                            (int)QTE_GET32(qte_wins[w].rects[r]),
+                            (int)QTE_GET32(qte_wins[w].rects[r] + 4),
+                            (int)QTE_GET32(qte_wins[w].rects[r] + 8),
+                            (int)QTE_GET32(qte_wins[w].rects[r] + 12));
+                }
+                fprintf(stderr, "]");
+            }
+            fprintf(stderr, "\n");
         }
         qte_region_register(qte_wins[i].id,
                             n > 0 ? (const uint8_t *)alloc : NULL, n);
@@ -864,15 +877,16 @@ static void qte_win_stack_add(int id, const uint8_t *rects, int nrects)
             return;
         }
         idx = qte_nwins++;
-    } else if (idx != qte_nwins - 1) {
-        /* re-shown: move to the top of the stack */
-        struct qte_win moved = qte_wins[idx];
-
-        memmove(&qte_wins[idx], &qte_wins[idx + 1],
-                (size_t)(qte_nwins - 1 - idx) * sizeof(struct qte_win));
-        qte_wins[qte_nwins - 1] = moved;
-        idx = qte_nwins - 1;
     }
+    /* Re-registration of a known window (the client resizes open
+     * windows when a dialog appears, e.g. the main window shrinks to
+     * a quadrant while the dialog window is created) updates the
+     * region in place: QWS altitude changes arrive as ChangeAltitude,
+     * not as Region creates.  Moving such a window to the top of the
+     * stack here stacked the resized window above the dialog that
+     * caused the resize, and both windows then clipped to disjoint
+     * quadrants (the command dialog rendered as split side-by-side
+     * panels). */
     qte_wins[idx].id = id;
     qte_wins[idx].nrects = nrects < QTE_RECTS_PER_REGION ? nrects
                                                          : QTE_RECTS_PER_REGION;
@@ -880,6 +894,23 @@ static void qte_win_stack_add(int id, const uint8_t *rects, int nrects)
         memcpy(qte_wins[idx].rects[r], rects + r * 16, 16);
     }
     qte_win_recompute();
+}
+
+/* ChangeAltitude raises a known window to the top of the stack (the
+ * QWS signal for "this window now stacks above the others", e.g. a
+ * popup menu re-showing or a dialog taking focus). */
+static void qte_win_stack_raise(int id)
+{
+    int idx = qte_win_find(id);
+
+    if (idx < 0 || idx == qte_nwins - 1) {
+        return;
+    }
+    struct qte_win moved = qte_wins[idx];
+
+    memmove(&qte_wins[idx], &qte_wins[idx + 1],
+            (size_t)(qte_nwins - 1 - idx) * sizeof(struct qte_win));
+    qte_wins[qte_nwins - 1] = moved;
 }
 
 static void qte_win_stack_remove(int id)
@@ -1134,6 +1165,8 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
          * (its unknown-window path acks immediately; a tracked window
          * gets the ack via updateAllocation()). */
         if (simple_len >= 4) {
+            qte_win_stack_raise((int)QTE_GET32(simple));
+            qte_win_recompute();
             qte_send_region_ack(c, (int)QTE_GET32(simple));
         }
         break;
