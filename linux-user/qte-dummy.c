@@ -112,7 +112,7 @@ static unsigned qte_fb_resize_seq;
 
 /* QWSDisplayData::init(): the client attaches to the server's shared
  * segment; the real server creates it with qwsSharedRamSize bytes. */
-#define QTE_SHARED_RAM_SIZE (32 * 1024)
+#define QTE_SHARED_RAM_SIZE (1024 * 1024)
 
 /* QLock::MAX_LOCKS — the display-lock semaphore is initialized to
  * this value by the real server (semctl SETVAL). */
