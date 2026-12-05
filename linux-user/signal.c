@@ -844,12 +844,13 @@ void dump_core_and_abort(CPUArchState *env, int target_sig)
         if (getenv("QTE_TRAP_DEBUG")) {
             fprintf(stderr,
                     "qemu: DEBUG crash: sig=%d pc=0x%08x ra=0x%08x "
-                    "a0=0x%08x a1=0x%08x sp=0x%08x\n",
+                    "a0=0x%08x a1=0x%08x sp=0x%08x badvaddr=0x%08x\n",
                     target_sig, (unsigned)env->active_tc.PC,
                     (unsigned)env->active_tc.gpr[31],
                     (unsigned)env->active_tc.gpr[4],
                     (unsigned)env->active_tc.gpr[5],
-                    (unsigned)env->active_tc.gpr[29]);
+                    (unsigned)env->active_tc.gpr[29],
+                    (unsigned)env->CP0_BadVAddr);
         }
     }
 
