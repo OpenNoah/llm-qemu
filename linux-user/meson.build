@@ -25,6 +25,42 @@ linux_user_ss.add(files(
 linux_user_ss.add(rt)
 linux_user_ss.add(libdw)
 
+# Optional Qt6 host GUI for the emulated framebuffer (qte-gui.cpp):
+# a window showing the guest screen plus input forwarding.  The SDK is
+# named by PKG_CONFIG_PATH at configure time, e.g.:
+#   PKG_CONFIG_PATH=/opt/Qt/6.12.1/gcc_64/lib/pkgconfig ninja -C build ...
+# Without Qt the qte_gui_* hooks fall back to weak no-ops in
+# qte-dummy.c, so the facility stays optional.
+#
+# Flags are taken straight from pkg-config rather than
+# dependency('Qt6...'): meson's Qt/pkg-config lookup caches and
+# re-paths detections (picking a system Qt6 over the SDK), while
+# run_command() below honours PKG_CONFIG_PATH exactly.
+qte_gui_pc = find_program('pkg-config', required: false)
+if qte_gui_pc.found()
+  pc_cflags = run_command(qte_gui_pc, '--cflags', 'Qt6Widgets', check: false)
+  pc_libs   = run_command(qte_gui_pc, '--libs', 'Qt6Widgets', check: false)
+  pc_libdir = run_command(qte_gui_pc, '--variable=libdir', 'Qt6Core',
+                          check: false)
+  if pc_cflags.returncode() == 0 and pc_libs.returncode() == 0
+    qte_gui_args = pc_cflags.stdout().split() + pc_libs.stdout().split()
+    # The SDK lives outside the system library path: bake an rpath in
+    # so the binary finds its Qt at run time.
+    if pc_libdir.returncode() == 0 and pc_libdir.stdout().strip() != ''
+      qte_gui_args += ['-Wl,-rpath,' + pc_libdir.stdout().strip()]
+    endif
+    message('QTE GUI: Qt6 found (' +
+            pc_libdir.stdout().strip() + '), enabling qte-gui.cpp')
+    linux_user_ss.add(files('qte-gui.cpp'))
+    linux_user_ss.add(declare_dependency(compile_args: qte_gui_args,
+                                         link_args: qte_gui_args))
+  else
+    message('QTE GUI: Qt6 not found, qte-gui.cpp disabled (no-op hooks)')
+  endif
+else
+  message('QTE GUI: pkg-config missing, qte-gui.cpp disabled')
+endif
+
 linux_user_ss.add(when: 'TARGET_HAS_BFLT', if_true: files('flatload.c'))
 linux_user_ss.add(when: 'TARGET_I386', if_true: files('vm86.c'))
 linux_user_ss.add(when: 'CONFIG_ARM_COMPATIBLE_SEMIHOSTING', if_true: files('semihost.c'))
