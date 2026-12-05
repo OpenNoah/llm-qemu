@@ -35,8 +35,7 @@
 
 #include <cstdint>
 #include <cstdio>
-
-#include <glib.h>
+#include <glib.h> /* the generated QAPI header needs glib's macros */
 
 /*
  * The generated QAPI header references the QAPI "QObject" builtin type
@@ -59,12 +58,10 @@ typedef struct QNull QNull;
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPaintEvent>
-#include <QString>
 #include <QWheelEvent>
 
 #include "qt-guest-frame.h"
 
-static void qt_dump_frame(const QImage &img, int idx);
 
 QtGuestFrame::QtGuestFrame(int idx, QWidget *parent)
     : QWidget(parent)
@@ -183,8 +180,6 @@ void QtGuestFrame::paintEvent(QPaintEvent *ev)
         }
         qt_bridge_fb_unlock(idx);
     }
-
-    qt_dump_frame(img, idx);
 
     QPainter p(this);
     /*
@@ -492,57 +487,3 @@ void QtGuestFrame::wheelEvent(QWheelEvent *ev)
     qt_bridge_wheel(idx, btn, gx, gy, have);
 }
 
-void QtGuestFrame::selftest_tap()
-{
-    uint32_t w, h;
-    const uint32_t *px;
-    int gx = 0, gy = 0;
-    bool have;
-
-    qt_bridge_fb_lock(idx);
-    have = qt_bridge_fb_get(idx, &w, &h, &px);
-    qt_bridge_fb_unlock(idx);
-    if (!have) {
-        return;
-    }
-
-    /*
-     * Center of the (letterboxed) image, mapped like a real press.
-     * Runs on the main thread under the BQL (via the event pump),
-     * so the bridge calls must not take the lock.
-     */
-    QPoint p = image_rect(size(), QSize((int)w, (int)h)).center();
-    have = to_guest_point(p, &gx, &gy);
-    qt_bridge_button(idx, INPUT_BUTTON_LEFT, true, gx, gy, have);
-    qt_bridge_button(idx, INPUT_BUTTON_LEFT, false, gx, gy, have);
-    fprintf(stderr, "QEMU_QT: selftest tap at guest (%d,%d)\n", gx, gy);
-}
-
-/*
- * Diagnostic (off by default): with QEMU_QT_PNG_DIR set, save one
- * frame per ~5 s from console 0's paint path. The PNG shows exactly
- * what the window is painting (the framebuffer interpreted as
- * 0x00RRGGBB), which separates guest/device color issues from Qt
- * rendering issues.
- */
-static void qt_dump_frame(const QImage &img, int idx)
-{
-    static const char *dir = getenv("QEMU_QT_PNG_DIR");
-    static int count;
-    static gint64 last;
-
-    if (!dir || idx != 0 || img.isNull()) {
-        return;
-    }
-    gint64 now = g_get_monotonic_time();
-    if (now - last < 5 * G_USEC_PER_SEC) {
-        return;
-    }
-    last = now;
-    if (count >= 120) {
-        return;
-    }
-    img.save(QString("%1/frame-%2.png")
-               .arg(dir)
-               .arg(QString::number(count++).rightJustified(3, '0')));
-}
