@@ -7093,6 +7093,212 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
     if (flags & CLONE_VFORK)
         flags &= ~(CLONE_VFORK | CLONE_VM);
 
+    if (getenv("QTE_FORK_DEBUG")) {
+        /* Who is forking (or spawning a thread)?  The guest's libraries
+         * are mapped into this process's address space, so
+         * /proc/self/maps resolves guest PCs to vendor files.  The libc
+         * fork()/pthread_create() stubs preserve the caller's return
+         * address in ra up to the syscall instruction, so ra is the
+         * vendor call site. */
+        unsigned int fpc = (unsigned)env->active_tc.PC;
+        unsigned int fra = (unsigned)env->active_tc.gpr[31];
+        abi_ulong fsp = env->active_tc.gpr[29];
+        int i;
+        void *stk;
+        struct { unsigned long s, e, off; char ln[512]; } mp[256];
+        int nmp = 0;
+
+        fprintf(stderr,
+                "qemu: QTE fork dbg: pid=%d flags=0x%x pc=0x%08x "
+                "ra=0x%08x a0=0x%08x a1=0x%08x sp=0x%08x\n",
+                (int)getpid(), flags, fpc, fra,
+                (unsigned)env->active_tc.gpr[4],
+                (unsigned)env->active_tc.gpr[5], (unsigned)fsp);
+
+        FILE *mpf = fopen("/proc/self/maps", "r");
+        if (mpf) {
+            char ln[512];
+            while (nmp < 256 && fgets(ln, sizeof(ln), mpf)) {
+                unsigned long s, e, off = 0;
+                if (sscanf(ln, "%lx-%lx %*s %lx", &s, &e, &off) >= 2) {
+                    mp[nmp].s = s;
+                    mp[nmp].e = e;
+                    mp[nmp].off = off;
+                    memcpy(mp[nmp].ln, ln, strlen(ln) + 1);
+                    nmp++;
+                }
+            }
+            fclose(mpf);
+        }
+        for (i = 0; i < nmp; i++) {
+            if ((fpc >= (unsigned)mp[i].s && fpc < (unsigned)mp[i].e)
+                || (fra >= (unsigned)mp[i].s && fra < (unsigned)mp[i].e)) {
+                fputs("qemu: QTE fork dbg:   ", stderr);
+                fputs(mp[i].ln, stderr);
+            }
+        }
+
+        stk = lock_user(VERIFY_READ, fsp, 96, 1);
+        if (stk) {
+            const abi_ulong *w = (const abi_ulong *)stk;
+            fprintf(stderr, "qemu: QTE fork dbg:   stack:");
+            for (i = 0; i < 24; i++) {
+                fprintf(stderr, " %08x", (unsigned)w[i]);
+            }
+            fputc('\n', stderr);
+            /* Resolve every stack word that lands in a mapping so the
+             * vendor return-address chain is directly readable. */
+            for (i = 0; i < 24; i++) {
+                int j;
+                for (j = 0; j < nmp; j++) {
+                    if ((unsigned)w[i] >= (unsigned)mp[j].s
+                        && (unsigned)w[i] < (unsigned)mp[j].e) {
+                        fprintf(stderr,
+                                "qemu: QTE fork dbg:   stk[%02d]=%08x "
+                                "%s", i, (unsigned)w[i], mp[j].ln);
+                        break;
+                    }
+                }
+            }
+            unlock_user(stk, fsp, 96);
+        }
+
+        /* LinuxThreads state at the fork syscall: inside libpthread's
+         * __fork, gpr[18] (s2) = the thread structure passed by libc's
+         * fork(); parent list: head = s2->[28], sentinel = s2+24, next
+         * via [4]; child list: head = s2->[40], sentinel = s2+40, next
+         * via [0]; per-thread hook at [8].  Dumping both lists shows
+         * whether an exited thread's descriptor is still linked. */
+        {
+            abi_ulong ts2 = env->active_tc.gpr[18];
+            abi_ulong tgp = env->active_tc.gpr[28];
+            static const int slotoff[5] = { -32568, -32548, -32596,
+                                            -32544, -32540 };
+            int k, li, i2;
+
+            fprintf(stderr, "qemu: QTE fork dbg:   gp=0x%08x s2=0x%08x\n",
+                    (unsigned)tgp, (unsigned)ts2);
+            for (k = 0; k < 5; k++) {
+                abi_ulong sa = tgp + (abi_long)slotoff[k];
+                void *sp2 = lock_user(VERIFY_READ, sa, 4, 1);
+                unsigned v = 0;
+                int j;
+                if (sp2) {
+                    memcpy(&v, sp2, 4);
+                    unlock_user(sp2, sa, 0);
+                }
+                fprintf(stderr, "qemu: QTE fork dbg:   slot%d=%08x",
+                        k, v);
+                for (j = 0; j < nmp; j++) {
+                    if (v >= (unsigned)mp[j].s && v < (unsigned)mp[j].e) {
+                        fprintf(stderr, " ->%s", mp[j].ln);
+                        break;
+                    }
+                }
+                fputc('\n', stderr);
+            }
+
+            if (ts2) {
+                unsigned char w[64];
+                void *pw = lock_user(VERIFY_READ, ts2, 64, 1);
+                if (pw) {
+                    unsigned v24 = 0, v28 = 0, v40 = 0;
+                    memcpy(w, pw, 64);
+                    unlock_user(pw, ts2, 0);
+                    memcpy(&v24, w + 24, 4);
+                    memcpy(&v28, w + 28, 4);
+                    memcpy(&v40, w + 40, 4);
+                    fprintf(stderr, "qemu: QTE fork dbg:   s2: +24=%08x"
+                            " +28=%08x +40=%08x\n", v24, v28, v40);
+                    for (li = 0; li < 2; li++) {
+                        unsigned node = li ? v40 : v28;
+                        unsigned sent = li ? (unsigned)(ts2 + 40)
+                                           : (unsigned)(ts2 + 24);
+                        int noff = li ? 0 : 4;
+                        fprintf(stderr, "qemu: QTE fork dbg:   list%d"
+                                " head=%08x sent=%08x\n", li, node, sent);
+                        for (i2 = 0; i2 < 16 && node && node != sent;
+                             i2++) {
+                            unsigned char e[256];
+                            unsigned nxt = 0, fn = 0, w12 = 0, w16 = 0,
+                                     w20 = 0;
+                            void *pe;
+                            int j;
+                            pe = lock_user(VERIFY_READ, node, 256, 1);
+                            if (!pe) {
+                                fprintf(stderr, "qemu: QTE fork dbg:"
+                                        "    [%d] %08x <unreadable>\n",
+                                        i2, node);
+                                break;
+                            }
+                            memcpy(e, pe, 256);
+                            unlock_user(pe, node, 0);
+                            memcpy(&nxt, e + noff, 4);
+                            memcpy(&fn, e + 8, 4);
+                            memcpy(&w12, e + 12, 4);
+                            memcpy(&w16, e + 16, 4);
+                            memcpy(&w20, e + 20, 4);
+                            fprintf(stderr, "qemu: QTE fork dbg:"
+                                    "    [%d] ent=%08x nxt=%08x fn8=%08x"
+                                    " w12=%08x w16=%08x w20=%08x\n",
+                                    i2, node, nxt, fn, w12, w16, w20);
+                            fprintf(stderr, "qemu: QTE fork dbg:"
+                                    "         words:");
+                            for (j = 0; j < 64; j++) {
+                                unsigned ww;
+                                memcpy(&ww, e + j * 4, 4);
+                                fprintf(stderr, " %08x", ww);
+                            }
+                            fputc('\n', stderr);
+                            for (j = 0; j < nmp; j++) {
+                                if (fn >= (unsigned)mp[j].s
+                                    && fn < (unsigned)mp[j].e) {
+                                    fprintf(stderr, "qemu: QTE fork dbg:"
+                                            "         fn8:%s", mp[j].ln);
+                                    break;
+                                }
+                            }
+                            node = nxt;
+                        }
+                    }
+                }
+            }
+
+            /* Wide scan: find every guest-memory word equal to this
+             * process's pid in rw mappings.  The child's abort() ->
+             * raise() targets the stale LinuxThreads tid (= the
+             * parent's pid); locating every copy of that value shows
+             * which field the child's raise() reads, so the fork
+             * child path can repair it to the child's own pid. */
+            {
+                abi_ulong mypid = (abi_ulong)getpid();
+                int j2;
+                for (j2 = 0; j2 < nmp; j2++) {
+                    unsigned long len = mp[j2].e - mp[j2].s;
+                    unsigned long cap;
+                    void *buf;
+                    unsigned long kk;
+                    cap = len > (8UL << 20) ? (8UL << 20) : len;
+                    buf = lock_user(VERIFY_READ, mp[j2].s, cap, 1);
+                    if (!buf) {
+                        continue;
+                    }
+                    for (kk = 0; kk + 4 <= cap; kk += 4) {
+                        abi_ulong word;
+                        memcpy(&word, (char *)buf + kk, 4);
+                        if (word == mypid) {
+                            fprintf(stderr, "qemu: QTE fork dbg:   "
+                                    "PID-WORD %08x at %08lx in %s",
+                                    (unsigned)mypid, mp[j2].s + kk,
+                                    mp[j2].ln);
+                        }
+                    }
+                    unlock_user(buf, mp[j2].s, 0);
+                }
+            }
+        }
+    }
+
     if (flags & CLONE_VM) {
         TaskState *parent_ts = get_task_state(cpu);
         new_thread_info info;
@@ -9366,17 +9572,26 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
                 const char *host_interp = path(interp);
 
                 if (qemu_is_target_elf(host_interp)) {
-                    /* program: the interpreter; guest argv:
-                     * [interp, script, ...rest] */
+                    /* The kernel would exec the interpreter with
+                     * argv = [interp, script, ...rest].  Here the fresh
+                     * qemu's program argument (nargv[n0]) is the
+                     * interpreter and qemu builds the guest's argv[0]
+                     * from it, so the guest argv must start straight
+                     * with the script: [script, ...rest].  Passing the
+                     * interp string as a guest argument made the shell
+                     * try to execute the interpreter binary *as a
+                     * script* ("cannot execute binary file", exit
+                     * 126) and sent the guest into a restart storm.
+                     * interp is no longer referenced after path(), so
+                     * it can be freed below. */
                     nargv = g_new0(char *, n0 + argc + 2);
                     for (i = 0; i < n0; i++) {
                         nargv[i] = qemu_reexec_argv[i];
                     }
                     nargv[n0] = (char *)host_interp;
-                    nargv[n0 + 1] = interp;
-                    nargv[n0 + 2] = (char *)p;
+                    nargv[n0 + 1] = (char *)p;
                     for (i = 1; i < argc; i++) {
-                        nargv[n0 + 2 + i] = argp[i];
+                        nargv[n0 + 1 + i] = argp[i];
                     }
                 }
                 g_free(interp);
