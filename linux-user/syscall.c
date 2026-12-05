@@ -9200,6 +9200,7 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
      * falls through to the legacy pass-through below. */
     if (qemu_reexec_argv && ((const char *)p)[0] == '/') {
         char **nargv = NULL;
+        char *prog = NULL;
         int n0 = qemu_reexec_optind;
         int i;
 
@@ -9212,9 +9213,22 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
             for (i = 0; i < n0; i++) {
                 nargv[i] = qemu_reexec_argv[i];
             }
-            nargv[n0] = (char *)exe;
-            for (i = 0; i < argc; i++) {
-                nargv[n0 + 1 + i] = argp[i];
+            /* The fresh qemu rebuilds the guest argv from its command
+             * line: argv[0] is the program argument, the following
+             * arguments come verbatim.  The guest's own argv[0] must
+             * therefore NOT be repeated, or the program sees it as
+             * its first argument.  The program argument stays the
+             * *unresolved* prefix path (not the symlink-resolved @exe
+             * path()): multi-call binaries pick their applet from the
+             * basename of argv[0], and "@exe" for /bin/ls resolves to
+             * .../bin/busybox, whose basename is no applet - busybox
+             * would then dispatch on argv[1] ("-la: applet not
+             * found").  The unresolved prefix path keeps the
+             * guest-visible basename and still loads the same file. */
+            prog = path_prefix_unresolved((const char *)p);
+            nargv[n0] = prog ? prog : (char *)exe;
+            for (i = 1; i < argc; i++) {
+                nargv[n0 + i] = argp[i];
             }
         } else {
             char *interp = qemu_script_interp(exe);
@@ -9240,13 +9254,64 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
                 g_free(interp);
             }
         }
+        if (!nargv && getenv("QTE_TRAP_DEBUG")) {
+            FILE *dbg = fopen("/tmp/opencode/trapdbg.log", "a");
+            if (dbg) {
+                fprintf(dbg, "trap: NO nargv: p=%s exe=%s target_elf=%d\n",
+                        (const char *)p, exe,
+                        (int)qemu_is_target_elf(exe));
+                fclose(dbg);
+            }
+        }
+        /* A guest execve of an absolute path under the system binary
+         * directories that is missing from the rootfs must not fall
+         * through to the host binary of the same name: the host
+         * kernel would run it natively (wrong architecture for the
+         * guest), e.g. a shell PATH search for "ls" would silently
+         * execute the host /usr/bin/ls instead of the emulated one.
+         * Report ENOENT so the guest moves on to its next candidate.
+         * Host-only trees (/opt SDK, /proc, ...) keep passing
+         * through, since guest code there may legitimately want a
+         * host binary. */
+        if (!nargv && path_prefix_active() &&
+            (!strncmp((const char *)p, "/bin/", 5) ||
+             !strncmp((const char *)p, "/sbin/", 6) ||
+             !strncmp((const char *)p, "/usr/bin/", 9) ||
+             !strncmp((const char *)p, "/usr/sbin/", 10) ||
+             !strncmp((const char *)p, "/usr/local/bin/", 15)) &&
+            !path_prefix_unresolved((const char *)p)) {
+            ret = -TARGET_ENOENT;
+            unlock_user(p, pathname, 0);
+            goto execve_end; /* frees argp/envp and unlocks strings */
+        }
         if (nargv) {
             fprintf(stderr, "qemu: execve trap: relaunching '%s' "
                             "with %s\n", (const char *)p,
                     qemu_reexec_argv[0]);
+            if (getenv("QTE_TRAP_DEBUG")) {
+                FILE *dbg = fopen("/tmp/opencode/trapdbg.log", "a");
+                if (dbg) {
+                    fprintf(dbg, "trap: p=%s exe=%s argv:", (const char *)p,
+                            exe);
+                    for (i = 0; nargv[i]; i++) {
+                        fprintf(dbg, " [%s]", nargv[i]);
+                    }
+                    fprintf(dbg, "\n");
+                    fclose(dbg);
+                }
+            }
             execve("/proc/self/exe", nargv, envp);
             /* execve failed: fall back to the pass-through below. */
+            if (getenv("QTE_TRAP_DEBUG")) {
+                FILE *dbg = fopen("/tmp/opencode/trapdbg.log", "a");
+                if (dbg) {
+                    fprintf(dbg, "trap: execve FAILED: %s\n",
+                            strerror(errno));
+                    fclose(dbg);
+                }
+            }
             g_free(nargv);
+            g_free(prog);
         }
     }
 

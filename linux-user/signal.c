@@ -841,6 +841,16 @@ void dump_core_and_abort(CPUArchState *env, int target_sig)
         setrlimit(RLIMIT_CORE, &nodump);
         (void) fprintf(stderr, "qemu: uncaught target signal %d (%s) - %s\n",
             target_sig, strsignal(host_sig), "core dumped" );
+        if (getenv("QTE_TRAP_DEBUG")) {
+            fprintf(stderr,
+                    "qemu: DEBUG crash: sig=%d pc=0x%08x ra=0x%08x "
+                    "a0=0x%08x a1=0x%08x sp=0x%08x\n",
+                    target_sig, (unsigned)env->active_tc.PC,
+                    (unsigned)env->active_tc.gpr[31],
+                    (unsigned)env->active_tc.gpr[4],
+                    (unsigned)env->active_tc.gpr[5],
+                    (unsigned)env->active_tc.gpr[29]);
+        }
     }
 
     preexit_cleanup(env, 128 + target_sig);
