@@ -42,6 +42,7 @@
 #include <QPainter>
 #include <QRect>
 #include <QTimer>
+#include <string>
 #include <QWidget>
 
 #include <atomic>
@@ -185,6 +186,13 @@ FbView::FbView(const char *fb_path, int width, int height, int scale_)
     resize(width * scale_, height * scale_);
     setFocusPolicy(Qt::StrongFocus);
     sync_geometry();
+    /* Opaque until the first refresh: alpha=1 everywhere, so a paint
+     * before the first poll cannot show transparent holes. */
+    for (int i = 3; i < fb.size(); i += 4) {
+        fb[i] = 0xff;
+    }
+    img = QImage(reinterpret_cast<const uchar *>(fb.constData()), w, h,
+                 QImage::Format_ARGB32);
 }
 
 /* Adopt the current emulated geometry (the dummy server owns it). */
@@ -319,6 +327,52 @@ void FbView::keyReleaseEvent(QKeyEvent *event)
     send_key(event, false);
 }
 
+/* QEMU_QTE_CLICK="x,y@ms;x,y@ms;..." injects synthetic clicks at
+ * framebuffer coordinates into the same input queue the real window
+ * events use (ms = delay from startup, default 0; the release follows
+ * 120 ms after the press).  For environments where XTEST button
+ * events are swallowed (only keys/motion get through), so scripted
+ * interaction stays possible: the clicks never leave the process. */
+static void qte_schedule_internal_clicks()
+{
+    const char *seq = getenv("QEMU_QTE_CLICK");
+
+    if (!seq || !seq[0]) {
+        return;
+    }
+    const char *p = seq;
+
+    for (;;) {
+        while (*p == ';' || *p == ' ') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        const char *semi = strchr(p, ';');
+        size_t len = semi ? (size_t)(semi - p) : strlen(p);
+        std::string tok(p, len);
+        int x = 0, y = 0, ms = 0;
+
+        if (sscanf(tok.c_str(), "%d,%d@%d", &x, &y, &ms) == 2 ||
+            sscanf(tok.c_str(), "%d,%d", &x, &y) == 2) {
+            if (sscanf(tok.c_str(), "%d,%d@%d", &x, &y, &ms) != 3) {
+                ms = 0;
+            }
+            QTimer::singleShot(ms, [x, y]() {
+                qte_input_mouse(x, y, QTE2_LEFT_BUTTON, qte_now_ms());
+                QTimer::singleShot(120, [x, y]() {
+                    qte_input_mouse(x, y, 0, qte_now_ms());
+                });
+            });
+        } else {
+            fprintf(stderr, "qemu: QTE GUI: bad QEMU_QTE_CLICK token '%s'\n",
+                    tok.c_str());
+        }
+        p = semi ? semi + 1 : p + len;
+    }
+}
+
 static void *qte_gui_thread(void *opaque)
 {
     struct qte_gui_args *args = static_cast<struct qte_gui_args *>(opaque);
@@ -334,6 +388,7 @@ static void *qte_gui_thread(void *opaque)
     free(args);
     fprintf(stderr, "qemu: QTE GUI: framebuffer window up (%dx%d, scale %d)\n",
             w, h, scale);
+    qte_schedule_internal_clicks();
 
     view.show();
     view.raise();

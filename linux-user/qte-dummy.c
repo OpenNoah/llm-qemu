@@ -48,6 +48,11 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+/* Forward declaration: the command handler taps the probe socket
+ * (defined below, next to the input probe/inject socket code). */
+static void qte_sock_broadcast(const char *fmt, ...)
+    __attribute__((format(printf, 1, 2)));
+
 /* ------------------------------------------------------------------ */
 /* Constants                                                           */
 /* ------------------------------------------------------------------ */
@@ -987,6 +992,11 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
             fprintf(stderr, "\n");
         }
     }
+    if (simple_len >= 4 && simple) {
+        qte_sock_broadcast("C %u %u", type, (unsigned)QTE_GET32(simple));
+    } else {
+        qte_sock_broadcast("C %u", type);
+    }
     switch (type) {
     case QTE_CMD_CREATE:
         /* invokeCreate(): hand out the next object id. */
@@ -1177,6 +1187,164 @@ void qte_input_mouse(int x, int y, uint16_t state, int time_ms)
     qte_input_push(&e);
 }
 
+/* ------------------------------------------------------------------ */
+/* Input probe/inject socket (QEMU_QTE_SOCK=<path>)                    */
+/* ------------------------------------------------------------------ */
+
+/* Some desktop sessions swallow synthetic button events (XTEST and
+ * RDP alike) while real mouse input works, which makes scripted
+ * interaction hard to validate.  This socket gives both directions
+ * without leaving the process: connected clients get one line per
+ * input event and QWS command the serving thread processes (the
+ * probe), and can inject events with "M x y state" /
+ * "K uni key mods press repeat" lines (the injector), which land in
+ * the same queue the GUI's window events use. */
+#include <stdarg.h>
+#include <sys/un.h>
+
+static int qte_sock_listen_fd = -1;
+static int qte_sock_clients[8];
+static int qte_sock_nclients;
+
+static int qte_sock_now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int)(ts.tv_sec % 100000) * 1000 + (int)(ts.tv_nsec / 1000000);
+}
+
+static void qte_sock_broadcast(const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        return;
+    }
+    qte_lock();
+    for (int i = 0; i < qte_sock_nclients; i++) {
+        if (send(qte_sock_clients[i], buf, (size_t)n, MSG_DONTWAIT) < 0 &&
+            errno != EAGAIN && errno != EWOULDBLOCK) {
+            close(qte_sock_clients[i]);
+            memmove(&qte_sock_clients[i], &qte_sock_clients[i + 1],
+                    (size_t)(qte_sock_nclients - i - 1) * sizeof(int));
+            qte_sock_nclients--;
+            i--;
+        }
+    }
+    qte_unlock();
+}
+
+static void qte_sock_handle_line(char *line)
+{
+    unsigned x, y, s, u, k, m, p, r;
+
+    if (sscanf(line, "M %u %u %u", &x, &y, &s) == 3) {
+        qte_input_mouse((int)x, (int)y, (uint16_t)s, qte_sock_now_ms());
+        qte_sock_broadcast("I M %u %u %u", x, y, s);
+    } else if (sscanf(line, "K %u %u %u %u %u", &u, &k, &m, &p, &r) == 5) {
+        qte_input_key((uint16_t)u, (uint16_t)k, (uint16_t)m,
+                      p != 0, r != 0);
+        qte_sock_broadcast("I K %u %u %u %u %u", u, k, m, p, r);
+    }
+}
+
+static void *qte_sock_serve(void *opaque)
+{
+    int fd = (int)(long)opaque;
+    char buf[256];
+    char acc[512];
+    size_t acclen = 0;
+
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+
+        if (n <= 0) {
+            break;
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            if (acclen < sizeof(acc) - 1) {
+                acc[acclen++] = buf[i];
+            }
+            if (buf[i] == '\n' || acclen == sizeof(acc) - 1) {
+                acc[acclen] = '\0';
+                qte_sock_handle_line(acc);
+                acclen = 0;
+            }
+        }
+    }
+    qte_lock();
+    for (int i = 0; i < qte_sock_nclients; i++) {
+        if (qte_sock_clients[i] == fd) {
+            close(fd);
+            memmove(&qte_sock_clients[i], &qte_sock_clients[i + 1],
+                    (size_t)(qte_sock_nclients - i - 1) * sizeof(int));
+            qte_sock_nclients--;
+            break;
+        }
+    }
+    qte_unlock();
+    return NULL;
+}
+
+static void *qte_sock_accept_loop(void *opaque)
+{
+    (void)opaque;
+    for (;;) {
+        int cfd = accept(qte_sock_listen_fd, NULL, NULL);
+        QemuThread th;
+
+        if (cfd < 0) {
+            break;
+        }
+        qte_lock();
+        if (qte_sock_nclients < (int)(sizeof(qte_sock_clients) /
+                                      sizeof(qte_sock_clients[0]))) {
+            qte_sock_clients[qte_sock_nclients++] = cfd;
+            qte_unlock();
+            qemu_thread_create(&th, "qte-sock-cl", qte_sock_serve,
+                               (void *)(long)cfd, QEMU_THREAD_DETACHED);
+            continue;
+        }
+        qte_unlock();
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void qte_sock_setup(void)
+{
+    const char *path = getenv("QEMU_QTE_SOCK");
+    struct sockaddr_un addr;
+    QemuThread th;
+    int fd;
+
+    if (!path || !path[0] || qte_sock_listen_fd >= 0) {
+        return;
+    }
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return;
+    }
+    unlink(path);
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    g_strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        listen(fd, 4) < 0) {
+        close(fd);
+        return;
+    }
+    qte_sock_listen_fd = fd;
+    qemu_thread_create(&th, "qte-sock", qte_sock_accept_loop, NULL,
+                       QEMU_THREAD_DETACHED);
+    fprintf(stderr, "qemu: QTE dummy: input socket '%s'\n", path);
+}
 
 /* QWSKeyEvent::SimpleData {window, unicode, keycode, modifiers,
  * is_press:1, is_auto_repeat:1}: 16 bytes; the two flag bits share
@@ -1237,8 +1405,10 @@ static void qte_pump_input(struct qte_conn *c)
 
         if (e.kind == QTE_INPUT_KEY) {
             qte_send_key(c, e.a, e.b, e.state, (uint32_t)e.d);
+            qte_sock_broadcast("M %u %u %u %d", e.a, e.b, e.state, e.d);
         } else {
             qte_send_mouse(c, e.a, e.b, e.state, e.c);
+            qte_sock_broadcast("M %u %u %u %d", e.a, e.b, e.state, e.c);
         }
     }
 }
@@ -1411,6 +1581,7 @@ int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
 
     qte_dummy_install_signal_handlers();
     qte_dummy_install_atfork();
+    qte_sock_setup();
 
     qemu_thread_create(&thread, "qte-dummy", qte_dummy_serve, c,
                        QEMU_THREAD_DETACHED);
