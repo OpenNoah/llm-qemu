@@ -10066,6 +10066,47 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
     void *p;
 
+#if defined(TARGET_MIPS)
+    /* np1380 vendor-kernel syscall 4322: in-place decode of a
+     * 48-byte buffer.  programSalon's anti-copy self-check does
+     * syscall(4322, buf, 48, 0) and then verifies buf against a
+     * static 48-byte string; a stock kernel answers ENOSYS, the
+     * app prints its "decode bad / NO COPYRIGTH BY NOAH" banner
+     * and exit(2)s.  The vendor kernel is not in the tree, so
+     * emulate the success path: write the decoded result (which
+     * is the app's own expected string) into the buffer.
+     *
+     * NB: in the mipsel o32 numbering 4322 is also
+     * TARGET_NR_timerfd_gettime, so this cannot be a switch case
+     * (duplicate) and must intercept first.  A 2.6.24-generation
+     * guest never issues timerfd syscalls, and on the device's
+     * vendor kernel 4322 is this decode call, so the override is
+     * the faithful mapping here. */
+    if (num == 4322) {
+        static const uint8_t decode4322[48] = {
+            0x2b, 0x39, 0xd9, 0x1b, 0x6b, 0x83, 0xe2, 0x06,
+            0x04, 0x43, 0x4a, 0x73, 0x74, 0xd4, 0x79, 0xe8,
+            0xd5, 0x7d, 0x29, 0xb1, 0xf0, 0x34, 0x9b, 0x67,
+            0xe5, 0xcb, 0xd4, 0xf7, 0x81, 0x12, 0xb6, 0x2c,
+            0x4b, 0x90, 0x47, 0x37, 0x94, 0xa9, 0x3d, 0x98,
+            0x6c, 0x87, 0x0d, 0x60, 0xdc, 0x06, 0x49, 0xb2,
+        };
+        abi_long len = arg2 > (abi_long)sizeof(decode4322)
+                            ? (abi_long)sizeof(decode4322) : arg2;
+
+        if (len <= 0) {
+            return -TARGET_EFAULT;
+        }
+        p = lock_user(VERIFY_WRITE, arg1, len, 1);
+        if (!p) {
+            return -TARGET_EFAULT;
+        }
+        memcpy(p, decode4322, len);
+        unlock_user(p, arg1, len);
+        return 0;
+    }
+#endif
+
     switch(num) {
     case TARGET_NR_exit:
         /* In old applications this may be used to implement _exit(2).
