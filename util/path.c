@@ -378,6 +378,11 @@ bool path_prefix_active(void)
     return base != NULL;
 }
 
+const char *path_base(void)
+{
+    return base;
+}
+
 char *path_prefix_unresolved(const char *name)
 {
     char *full;

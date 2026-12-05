@@ -22,6 +22,8 @@ const char *path_create(const char *name);
 const char *path_readlink(const char *name);
 /* True when init_paths() installed a prefix (-L). */
 bool path_prefix_active(void);
+/* The prefix itself (absolute, NULL when none). */
+const char *path_base(void);
 /* The prefix path for @name *without* resolving guest symlinks, or
  * NULL if no prefix is set or the path does not exist under it.
  * Unlike path(), a result keeps the guest-visible basename: multi-call

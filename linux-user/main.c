@@ -764,6 +764,26 @@ int main(int argc, char **argv, char **envp)
     /* Scan interp_prefix dir for replacement files. */
     init_paths(interp_prefix);
 
+    /* The guest inherits this process's cwd: a shell's relative-path
+     * operations (a bare "ls") would otherwise see the host directory
+     * qemu was launched from.  When that directory is outside the
+     * emulation prefix, start the guest at the prefix root instead;
+     * getcwd() reports it back to the guest as "/". */
+    {
+        const char *pbase = path_base();
+
+        if (pbase && pbase[0] == '/') {
+            char cwd[4096];
+
+            if (getcwd(cwd, sizeof cwd) &&
+                strncmp(cwd, pbase, strlen(pbase)) != 0 &&
+                chdir(pbase) != 0) {
+                fprintf(stderr, "qemu: warning: cannot enter '%s': %s\n",
+                        pbase, strerror(errno));
+            }
+        }
+    }
+
     init_qemu_uname_release();
 
     /*
