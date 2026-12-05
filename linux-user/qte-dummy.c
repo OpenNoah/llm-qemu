@@ -1300,6 +1300,10 @@ static void qte_jz_ts_mouse(int x, int y, uint16_t state)
 
         qte_jz_ts_fd = open(resolved, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
         if (qte_jz_ts_fd < 0) {
+            if (qte_debug()) {
+                fprintf(stderr, "qemu: QTE: jz_ts open failed: %s\n",
+                        strerror(errno));
+            }
             return; /* no reader yet: drop the event */
         }
     }
@@ -1308,9 +1312,23 @@ static void qte_jz_ts_mouse(int x, int y, uint16_t state)
     ev.y = (uint16_t)y;
     ev.pressure = down ? 1000 : 0;
     ev.pad = 0;
-    if (write(qte_jz_ts_fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) {
-        close(qte_jz_ts_fd);
-        qte_jz_ts_fd = -1;
+    if (qte_debug()) {
+        fprintf(stderr, "qemu: QTE: jz_ts %s (%d,%d)\n",
+                down ? "down" : "up", x, y);
+    }
+    /* The TPanel handler averages QT_QWS_TP_MINIMUM_SAMPLES pressed
+     * samples before emitting mouseChanged, so a single press record
+     * (one Qt mouse-press event) would never register; send the
+     * pressed position as a burst, like the real driver's sampling
+     * rate does.  Releases are single records. */
+    int reps = down ? 8 : 1;
+
+    for (int i = 0; i < reps; i++) {
+        if (write(qte_jz_ts_fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) {
+            close(qte_jz_ts_fd);
+            qte_jz_ts_fd = -1;
+            break;
+        }
     }
 }
 
