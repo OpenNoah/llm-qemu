@@ -1097,6 +1097,34 @@ static void *qte_dummy_serve(void *opaque)
 
 static void qte_dummy_install_signal_handlers(void);
 
+/* A guest fork() is a real fork() of the qemu process: the child
+ * inherits this module's state (SysV tracking list, backing-file
+ * path), but the host objects belong to the forking parent.  When
+ * the child exits — e.g. after a failed execve() of a /bin/sh helper,
+ * which QtPalmtop apps spawn — its preexit cleanup must not IPC_RMID
+ * the live display lock / region manager segments or unlink the
+ * backing file out from under the parent's guest (the parent's QLock
+ * then spins on a removed semid and the guest crashes).  The child
+ * handler below forbids cleanup in the fork; the parent keeps
+ * ownership of the host objects. */
+static bool qte_cleanup_forbidden;
+
+static void qte_dummy_atfork_child(void)
+{
+    qte_cleanup_forbidden = true;
+}
+
+static void qte_dummy_install_atfork(void)
+{
+    static bool installed;
+
+    if (installed) {
+        return;
+    }
+    installed = true;
+    pthread_atfork(NULL, NULL, qte_dummy_atfork_child);
+}
+
 int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
                                size_t pathlen)
 {
@@ -1137,6 +1165,7 @@ int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
     qte_unlock();
 
     qte_dummy_install_signal_handlers();
+    qte_dummy_install_atfork();
 
     qemu_thread_create(&thread, "qte-dummy", qte_dummy_serve, c,
                        QEMU_THREAD_DETACHED);
@@ -1218,6 +1247,9 @@ static void qte_dummy_cleanup(void)
 {
     static bool done;
 
+    if (qte_cleanup_forbidden) {
+        return; /* forked child: the parent owns the host objects */
+    }
     if (done) {
         return;
     }
