@@ -3243,6 +3243,42 @@ static abi_long do_socket(int domain, int type, int protocol)
     return ret;
 }
 
+/* Trace AF_UNIX socket file accesses: print the sun_path a guest
+ * process binds or connects to.  Qt/Embedded (Qt2) client/server
+ * communication goes through pathname AF_UNIX sockets
+ * (/tmp/qtembedded-<id>/QtEmbedded-<id> and /tmp/.qt_soundserver-<id>),
+ * whose sun_path the path() redirection layer does not rewrite yet —
+ * printing them makes those accesses visible while that is worked on.
+ *
+ * Enabled by default; set QEMU_UNIX_SOCKET_TRACE=0 to silence.
+ */
+static void trace_unix_socket_access(const char *op, int sockfd,
+                                     struct sockaddr *addr)
+{
+    static int enabled = -1;
+    struct sockaddr_un *un;
+
+    if (addr->sa_family != AF_UNIX) {
+        return;
+    }
+    if (enabled < 0) {
+        const char *env = getenv("QEMU_UNIX_SOCKET_TRACE");
+        enabled = !(env && env[0] == '0' && env[1] == '\0');
+    }
+    if (!enabled) {
+        return;
+    }
+
+    un = (struct sockaddr_un *)addr;
+    if (un->sun_path[0] == '\0') {
+        /* Linux abstract namespace socket: no filesystem pathname */
+        fprintf(stderr, "qemu: AF_UNIX %s(fd %d): <abstract>\n", op, sockfd);
+    } else {
+        fprintf(stderr, "qemu: AF_UNIX %s(fd %d): '%s'\n", op, sockfd,
+                un->sun_path);
+    }
+}
+
 /* do_bind() Must return target values and target errnos. */
 static abi_long do_bind(int sockfd, abi_ulong target_addr,
                         socklen_t addrlen)
@@ -3259,6 +3295,8 @@ static abi_long do_bind(int sockfd, abi_ulong target_addr,
     ret = target_to_host_sockaddr(sockfd, addr, target_addr, addrlen);
     if (ret)
         return ret;
+
+    trace_unix_socket_access("bind", sockfd, addr);
 
     return get_errno(bind(sockfd, addr, addrlen));
 }
@@ -3279,6 +3317,8 @@ static abi_long do_connect(int sockfd, abi_ulong target_addr,
     ret = target_to_host_sockaddr(sockfd, addr, target_addr, addrlen);
     if (ret)
         return ret;
+
+    trace_unix_socket_access("connect", sockfd, addr);
 
     return get_errno(safe_connect(sockfd, addr, addrlen));
 }
@@ -8811,10 +8851,18 @@ int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
         return fd;
     }
 
+    /*
+     * Creations must resolve into the emulation root even when the
+     * pathname does not exist there yet; plain opens keep the
+     * existence-based path() lookup (which falls back to the host).
+     */
+    const char *resolved = (flags & (O_CREAT | O_TMPFILE))
+                           ? path_create(pathname) : path(pathname);
+
     if (safe) {
-        return safe_openat(dirfd, path(pathname), flags, mode);
+        return safe_openat(dirfd, resolved, flags, mode);
     } else {
-        return openat(dirfd, path(pathname), flags, mode);
+        return openat(dirfd, resolved, flags, mode);
     }
 }
 
@@ -8863,7 +8911,8 @@ static int do_openat2(CPUArchState *cpu_env, abi_long dirfd,
              * RESOLVE_BENEATH rejects absolute paths; RESOLVE_IN_ROOT
              * resolves them relative to dirfd.
              */
-            host_pathname = path(pathname);
+            host_pathname = (how.flags & (O_CREAT | O_TMPFILE))
+                            ? path_create(pathname) : path(pathname);
         }
         ret = get_errno(safe_openat2(dirfd, host_pathname, &how,
                                      sizeof(struct open_how_ver0)));
@@ -8985,7 +9034,12 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
         goto execve_efault;
     }
 
-    const char *exe = p;
+    /* Redirect the pathname into the emulation root, if one is set.
+     * Note that execve is passed through to the host kernel, so a
+     * target-architecture binary here relies on binfmt_misc to
+     * re-enter QEMU.
+     */
+    const char *exe = path(p);
     if (is_proc_myself(p, "exe")) {
         exe = exec_path;
     }
@@ -9849,7 +9903,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_creat:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(creat(p, arg2));
+        ret = get_errno(creat(path_create(p), arg2));
         fd_trans_unregister(ret);
         unlock_user(p, arg1, 0);
         return ret;
@@ -9863,7 +9917,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(link(p, p2));
+                ret = get_errno(link(path(p), path_create(p2)));
             unlock_user(p2, arg2, 0);
             unlock_user(p, arg1, 0);
         }
@@ -9880,7 +9934,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(linkat(arg1, p, arg3, p2, arg5));
+                ret = get_errno(linkat(arg1, path(p), arg3, path_create(p2), arg5));
             unlock_user(p, arg2, 0);
             unlock_user(p2, arg4, 0);
         }
@@ -9890,7 +9944,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_unlink:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(unlink(p));
+        ret = get_errno(unlink(path(p)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -9898,7 +9952,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_unlinkat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(unlinkat(arg1, p, arg3));
+        ret = get_errno(unlinkat(arg1, path(p), arg3));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -9909,7 +9963,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chdir:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chdir(p));
+        ret = get_errno(chdir(path(p)));
         unlock_user(p, arg1, 0);
         return ret;
 #ifdef TARGET_NR_time
@@ -9928,7 +9982,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mknod:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(mknod(p, arg2, arg3));
+        ret = get_errno(mknod(path_create(p), arg2, arg3));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -9936,7 +9990,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mknodat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(mknodat(arg1, p, arg3, arg4));
+        ret = get_errno(mknodat(arg1, path_create(p), arg3, arg4));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -9944,7 +9998,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chmod:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chmod(p, arg2));
+        ret = get_errno(chmod(path(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10002,9 +10056,10 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
              * string.
              */
             if (!arg5) {
-                ret = mount(p, p2, p3, (unsigned long)arg4, NULL);
+                ret = mount(path(p), path(p2), p3, (unsigned long)arg4, NULL);
             } else {
-                ret = mount(p, p2, p3, (unsigned long)arg4, g2h(cpu, arg5));
+                ret = mount(path(p), path(p2), p3, (unsigned long)arg4,
+                            g2h(cpu, arg5));
             }
             ret = get_errno(ret);
 
@@ -10026,7 +10081,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(umount(p));
+        ret = get_errno(umount(path(p)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10049,7 +10104,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                 unlock_user(p2, arg2, 0);
                 return -TARGET_EFAULT;
             }
-            ret = get_errno(sys_move_mount(arg1, p2, arg3, p4, arg5));
+            ret = get_errno(sys_move_mount(arg1, path(p2), arg3, path(p4),
+                                           arg5));
 
             unlock_user(p2, arg2, 0);
             unlock_user(p4, arg4, 0);
@@ -10077,7 +10133,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                 host_flags |= O_CLOEXEC;
             }
 
-            ret = get_errno(sys_open_tree(arg1, p2, host_flags));
+            ret = get_errno(sys_open_tree(arg1, path(p2), host_flags));
 
             unlock_user(p2, arg2, 0);
 
@@ -10123,7 +10179,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             }
             if (!(p = lock_user_string(arg1)))
                 return -TARGET_EFAULT;
-            ret = get_errno(utime(p, host_tbuf));
+            ret = get_errno(utime(path(p), host_tbuf));
             unlock_user(p, arg1, 0);
         }
         return ret;
@@ -10183,7 +10239,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg2))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(faccessat(arg1, p, arg3, 0));
+        ret = get_errno(faccessat(arg1, path(p), arg3, 0));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -10192,7 +10248,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg2))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(faccessat(arg1, p, arg3, arg4));
+        ret = get_errno(faccessat(arg1, path(p), arg3, arg4));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -10218,7 +10274,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(rename(p, p2));
+                ret = get_errno(rename(path(p), path_create(p2)));
             unlock_user(p2, arg2, 0);
             unlock_user(p, arg1, 0);
         }
@@ -10233,7 +10289,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(renameat(arg1, p, arg3, p2));
+                ret = get_errno(renameat(arg1, path(p), arg3, path_create(p2)));
             unlock_user(p2, arg4, 0);
             unlock_user(p, arg2, 0);
         }
@@ -10248,7 +10304,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2) {
                 ret = -TARGET_EFAULT;
             } else {
-                ret = get_errno(sys_renameat2(arg1, p, arg3, p2, arg5));
+                ret = get_errno(sys_renameat2(arg1, path(p), arg3,
+                                              path_create(p2), arg5));
             }
             unlock_user(p2, arg4, 0);
             unlock_user(p, arg2, 0);
@@ -10259,7 +10316,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mkdir:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(mkdir(p, arg2));
+        ret = get_errno(mkdir(path_create(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10267,7 +10324,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mkdirat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(mkdirat(arg1, p, arg3));
+        ret = get_errno(mkdirat(arg1, path_create(p), arg3));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -10275,7 +10332,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_rmdir:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(rmdir(p));
+        ret = get_errno(rmdir(path(p)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10327,7 +10384,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_umount2:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(umount2(p, arg2));
+        ret = get_errno(umount2(path(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10949,7 +11006,10 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(symlink(p, p2));
+                /* The target string is the link's content, not a
+                 * pathname to resolve; only the new linkpath is
+                 * rewritten. */
+                ret = get_errno(symlink(p, path_create(p2)));
             unlock_user(p2, arg2, 0);
             unlock_user(p, arg1, 0);
         }
@@ -10964,7 +11024,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(symlinkat(p, arg2, p2));
+                /* As above: @p is the link content, @p2 the new link. */
+                ret = get_errno(symlinkat(p, arg2, path_create(p2)));
             unlock_user(p2, arg3, 0);
             unlock_user(p, arg1, 0);
         }
@@ -11013,7 +11074,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_swapon:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(swapon(p, arg2));
+        ret = get_errno(swapon(path(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -11109,7 +11170,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_truncate:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(truncate(p, arg2));
+        ret = get_errno(truncate(path(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -11123,7 +11184,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_fchmodat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(fchmodat(arg1, p, arg3, 0));
+        ret = get_errno(fchmodat(arg1, path(p), arg3, 0));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -11132,7 +11193,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg2))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(safe_fchmodat2(arg1, p, arg3, arg4));
+        ret = get_errno(safe_fchmodat2(arg1, path(p), arg3, arg4));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -12111,6 +12172,22 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user(VERIFY_WRITE, arg1, arg2, 0)))
             return -TARGET_EFAULT;
         ret = get_errno(sys_getcwd1(p, arg2));
+        if (!is_error(ret) && ret > 0) {
+            /*
+             * If the current directory lies under the emulation root,
+             * hide the prefix from the target so that relative paths
+             * resolved against it keep working after a redirected
+             * chdir().
+             */
+            g_autofree char *cwd = path_unprefix((char *)p);
+            if (cwd) {
+                size_t len = strlen(cwd);
+                if (len < (size_t)ret) {
+                    memcpy(p, cwd, len + 1);
+                    ret = len;
+                }
+            }
+        }
         unlock_user(p, arg1, ret);
         return ret;
     case TARGET_NR_capget:
@@ -12381,7 +12458,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_lchown:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(lchown(p, low2highuid(arg2), low2highgid(arg3)));
+        ret = get_errno(lchown(path(p), low2highuid(arg2), low2highgid(arg3)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -12470,7 +12547,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_fchownat:
         if (!(p = lock_user_string(arg2))) 
             return -TARGET_EFAULT;
-        ret = get_errno(fchownat(arg1, p, low2highuid(arg3),
+        ret = get_errno(fchownat(arg1, path(p), low2highuid(arg3),
                                  low2highgid(arg4), arg5));
         unlock_user(p, arg2, 0);
         return ret;
@@ -12519,7 +12596,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chown:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chown(p, low2highuid(arg2), low2highgid(arg3)));
+        ret = get_errno(chown(path(p), low2highuid(arg2), low2highgid(arg3)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -12536,7 +12613,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_lchown32:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(lchown(p, arg2, arg3));
+        ret = get_errno(lchown(path(p), arg2, arg3));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -12845,7 +12922,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chown32:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chown(p, arg2, arg3));
+        ret = get_errno(chown(path(p), arg2, arg3));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -13066,9 +13143,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         p = lock_user_string(arg1);
         if (p) {
             if (num == TARGET_NR_listxattr) {
-                ret = get_errno(listxattr(p, b, arg3));
+                ret = get_errno(listxattr(path(p), b, arg3));
             } else {
-                ret = get_errno(llistxattr(p, b, arg3));
+                ret = get_errno(llistxattr(path(p), b, arg3));
             }
         } else {
             ret = -TARGET_EFAULT;
@@ -13104,9 +13181,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             n = lock_user_string(arg2);
             if (p && n) {
                 if (num == TARGET_NR_setxattr) {
-                    ret = get_errno(setxattr(p, n, v, arg4, arg5));
+                    ret = get_errno(setxattr(path(p), n, v, arg4, arg5));
                 } else {
-                    ret = get_errno(lsetxattr(p, n, v, arg4, arg5));
+                    ret = get_errno(lsetxattr(path(p), n, v, arg4, arg5));
                 }
             } else {
                 ret = -TARGET_EFAULT;
@@ -13149,9 +13226,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             n = lock_user_string(arg2);
             if (p && n) {
                 if (num == TARGET_NR_getxattr) {
-                    ret = get_errno(getxattr(p, n, v, arg4));
+                    ret = get_errno(getxattr(path(p), n, v, arg4));
                 } else {
-                    ret = get_errno(lgetxattr(p, n, v, arg4));
+                    ret = get_errno(lgetxattr(path(p), n, v, arg4));
                 }
             } else {
                 ret = -TARGET_EFAULT;
@@ -13188,9 +13265,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             n = lock_user_string(arg2);
             if (p && n) {
                 if (num == TARGET_NR_removexattr) {
-                    ret = get_errno(removexattr(p, n));
+                    ret = get_errno(removexattr(path(p), n));
                 } else {
-                    ret = get_errno(lremovexattr(p, n));
+                    ret = get_errno(lremovexattr(path(p), n));
                 }
             } else {
                 ret = -TARGET_EFAULT;
