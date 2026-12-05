@@ -1284,6 +1284,14 @@ static unsigned qte_input_head, qte_input_tail;
  * because there is no server to talk to anyway. */
 static int qte_jz_ts_fd = -1;
 
+/* Resolved host path for the emulated /dev/jz_ts device node (the
+ * rootfs-relative name when running with -L); process-lifetime
+ * cache.  Also used by the Qt GUI's jz_ts feed daemon (qte-gui.cpp). */
+const char *qte_jz_ts_path(void)
+{
+    return path_create("/dev/jz_ts");
+}
+
 static void qte_jz_ts_mouse(int x, int y, uint16_t state)
 {
     struct {
@@ -1296,7 +1304,7 @@ static void qte_jz_ts_mouse(int x, int y, uint16_t state)
     bool down = (state & 0x0007) != 0; /* Qt2 Left/Right/MidButton */
 
     if (qte_jz_ts_fd < 0) {
-        const char *resolved = path_create("/dev/jz_ts");
+        const char *resolved = qte_jz_ts_path();
 
         qte_jz_ts_fd = open(resolved, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
         if (qte_jz_ts_fd < 0) {

@@ -32,7 +32,9 @@
  *
  * Enable with QEMU_QTE_GUI=1 (the window only appears for runs that
  * actually stand up the dummy QWS server).  QEMU_QTE_GUI_SCALE
- * selects the pixel scale factor (default 2).
+ * selects the pixel scale factor (default 2).  The same process also
+ * hosts the jz_ts FIFO feed daemon (see below), which replaces the
+ * former standalone ts-feed.py.
  */
 
 #include <QApplication>
@@ -47,12 +49,17 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -373,6 +380,288 @@ static void qte_schedule_internal_clicks()
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Built-in jz_ts FIFO feed daemon                                      */
+/* ------------------------------------------------------------------ */
+
+/* Replaces the former standalone ts-feed.py daemon.  This thread holds
+ * the emulated /dev/jz_ts FIFO open from both ends (so the guest
+ * TPanel's blocking reader-open never stalls and our writes never see
+ * ENXPIPE) and injects TS_EVENT samples on commands from a unix
+ * socket.  Commands (one line each):
+ *
+ *   P <x> <y> <fmt> [n]   press: write n samples at (x, y) (default 8)
+ *   R [fmt]               release: one sub-threshold sample
+ *   M <x> <y> [n] [fmt]   move while pressed: n samples (default 4)
+ *   quit                  shut the daemon down
+ *
+ * Formats:
+ *   A  8 bytes:  u16 pressure, u16 x, u16 y, u16 pad   (IPAQ/K2 TS_EVENT)
+ *   B  24 bytes: i32 y, i32 x, i32 pressure, i64 ms    (SL5XXX TS_EVENT)
+ *   J  10 bytes: u16 status, u16 x, u16 y, u16 pressure, u16 pad
+ *               (jz_ts.h struct ts_event; status 1=PENDOWN 0=PENUP;
+ *               the np1380 device format)
+ *
+ * Socket path: QEMU_QTE_TS_SOCK (default /tmp/qemu-qte-tsfeed.sock).
+ * FIFO path:   QEMU_QTE_TS_FIFO, else the guest's /dev/jz_ts resolved
+ * through the -L rootfs.  Started by qte_gui_start(); runs with or
+ * without a display so scripted taps work headless too. */
+
+static std::atomic<bool> qte_tsfeed_started;
+static std::atomic<bool> qte_tsfeed_stop;
+static int qte_tsfeed_fd = -1;
+
+static void qte_tsfeed_log(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "qemu: QTE ts-feed: %s\n", buf);
+}
+
+/* (Re)open the FIFO write end, retrying while it is not there yet. */
+static bool qte_tsfeed_writer(const char *fifo)
+{
+    while (qte_tsfeed_fd < 0) {
+        qte_tsfeed_fd = open(fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (qte_tsfeed_fd >= 0) {
+            break;
+        }
+        if (errno != ENOENT) {
+            qte_tsfeed_log("open %s: %s (retry)\n", fifo, strerror(errno));
+        }
+        usleep(300 * 1000);
+    }
+    return qte_tsfeed_fd >= 0;
+}
+
+/* Pack and write one sample; false on a write error (the caller then
+ * reopens the FIFO, like the old daemon did). */
+static bool qte_tsfeed_sample(int fd, char fmt, int x, int y, int pressure)
+{
+    unsigned char b[32];
+    size_t n;
+
+    if (fmt == 'A') {
+        uint16_t f[4] = { (uint16_t)pressure, (uint16_t)x,
+                          (uint16_t)y, 0 };
+
+        memcpy(b, f, sizeof(f));
+        n = sizeof(f);
+    } else if (fmt == 'J') {
+        uint16_t f[5] = { (uint16_t)(pressure ? 1 : 0), (uint16_t)x,
+                          (uint16_t)y, (uint16_t)pressure, 0 };
+
+        memcpy(b, f, sizeof(f));
+        n = sizeof(f);
+    } else { /* B: i32 y, i32 x, i32 pressure, i64 ms */
+        int32_t i[3] = { y, x, pressure };
+        int64_t ms = 0;
+
+        memcpy(b, i, sizeof(i));
+        memcpy(b + sizeof(i), &ms, sizeof(ms));
+        n = sizeof(i) + sizeof(ms);
+    }
+    return write(fd, b, n) == (ssize_t)n;
+}
+
+/* Write a paced burst of `n` samples; returns false when the FIFO went
+ * away for good. */
+static bool qte_tsfeed_burst(const char *fifo, char fmt,
+                             int x, int y, int pressure, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (!qte_tsfeed_writer(fifo) ||
+            !qte_tsfeed_sample(qte_tsfeed_fd, fmt, x, y, pressure)) {
+            if (qte_tsfeed_fd >= 0) {
+                close(qte_tsfeed_fd);
+                qte_tsfeed_fd = -1;
+            }
+            return false;
+        }
+        usleep(10 * 1000); /* the real driver's sampling cadence */
+    }
+    return true;
+}
+
+/* One command line; returns false when the daemon should stop. */
+static bool qte_tsfeed_cmd(char *line, const char *fifo, int cfd)
+{
+    char *p = line;
+    int x = 0, y = 0, n = 0;
+    char fmt = 'A';
+
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    size_t l = strlen(p);
+    while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r' ||
+                     p[l - 1] == ' ' || p[l - 1] == '\t')) {
+        p[--l] = '\0';
+    }
+    if (!*p) {
+        return true;
+    }
+    if (!strcmp(p, "quit")) {
+        qte_tsfeed_log("bye\n");
+        return false;
+    }
+
+    char cmd = p[0];
+    char *rest = p + 1;
+
+    switch (cmd) {
+    case 'P':
+        if (sscanf(rest, " %d %d %c", &x, &y, &fmt) < 3) {
+            break;
+        }
+        n = (sscanf(rest, " %d %d %c %d", &x, &y, &fmt, &n) == 4) ? n : 8;
+        if (qte_tsfeed_burst(fifo, fmt, x, y, 1000, n)) {
+            qte_tsfeed_log("press %c (%d,%d) x%d\n", fmt, x, y, n);
+        } else {
+            send(cfd, "!\n", 2, MSG_DONTWAIT);
+        }
+        break;
+    case 'M':
+        if (sscanf(rest, " %d %d", &x, &y) < 2) {
+            break;
+        }
+        n = 4;
+        {
+            char f;
+
+            if (sscanf(rest, " %d %d %d %c", &x, &y, &n, &f) == 4) {
+                fmt = f;
+            }
+        }
+        if (qte_tsfeed_burst(fifo, fmt, x, y, 1000, n)) {
+            qte_tsfeed_log("move (%d,%d) x%d\n", x, y, n);
+        } else {
+            send(cfd, "!\n", 2, MSG_DONTWAIT);
+        }
+        break;
+    case 'R':
+        if (sscanf(rest, " %c", &fmt) != 1) {
+            fmt = 'A';
+        }
+        if (qte_tsfeed_burst(fifo, fmt, 0, 0, 0, 1)) {
+            qte_tsfeed_log("release (%c)\n", fmt);
+        } else {
+            send(cfd, "!\n", 2, MSG_DONTWAIT);
+        }
+        break;
+    default:
+        send(cfd, "?\n", 2, MSG_DONTWAIT);
+        break;
+    }
+    return true;
+}
+
+static void *qte_tsfeed_thread(void *opaque)
+{
+    const char *fifo = static_cast<char *>(opaque);
+    const char *sock = getenv("QEMU_QTE_TS_SOCK");
+
+    if (!sock || !sock[0]) {
+        sock = "/tmp/qemu-qte-tsfeed.sock";
+    }
+    unlink(sock);
+    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    if (sfd < 0) {
+        qte_tsfeed_log("socket: %s\n", strerror(errno));
+        free((void *)fifo);
+        return nullptr;
+    }
+    struct sockaddr_un addr;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock) >= sizeof(addr.sun_path)) {
+        qte_tsfeed_log("socket path too long: %s\n", sock);
+        close(sfd);
+        free((void *)fifo);
+        return nullptr;
+    }
+    strncpy(addr.sun_path, sock, sizeof(addr.sun_path) - 1);
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        qte_tsfeed_log("bind %s: %s\n", sock, strerror(errno));
+        close(sfd);
+        free((void *)fifo);
+        return nullptr;
+    }
+    listen(sfd, 4);
+    qte_tsfeed_log("listening on %s, fifo %s\n", sock, fifo);
+
+    while (!qte_tsfeed_stop.load()) {
+        int cfd = accept(sfd, nullptr, nullptr);
+
+        if (cfd < 0) {
+            if (errno == EINTR && !qte_tsfeed_stop.load()) {
+                continue;
+            }
+            break;
+        }
+        FILE *cf = fdopen(cfd, "r");
+
+        if (!cf) {
+            close(cfd);
+            continue;
+        }
+        char ln[256];
+
+        while (fgets(ln, sizeof(ln), cf)) {
+            if (!qte_tsfeed_cmd(ln, fifo, cfd)) {
+                goto done;
+            }
+        }
+        fclose(cf);
+    }
+done:
+    close(sfd);
+    if (qte_tsfeed_fd >= 0) {
+        close(qte_tsfeed_fd);
+        qte_tsfeed_fd = -1;
+    }
+    free((void *)fifo);
+    return nullptr;
+}
+
+static void qte_tsfeed_start(void)
+{
+    bool expected = false;
+
+    if (!qte_tsfeed_started.compare_exchange_strong(expected, true)) {
+        return; /* already running */
+    }
+    const char *fifo = getenv("QEMU_QTE_TS_FIFO");
+
+    if (!fifo || !fifo[0]) {
+        fifo = qte_jz_ts_path();
+    }
+    char *copy = fifo ? strdup(fifo) : strdup("/dev/jz_ts");
+
+    if (!copy) {
+        return;
+    }
+    qte_tsfeed_stop = false;
+    pthread_t th;
+    pthread_attr_t attr;
+
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, qte_tsfeed_thread, copy) != 0) {
+        pthread_attr_destroy(&attr);
+        free(copy);
+        qte_tsfeed_log("thread creation failed\n");
+        return;
+    }
+    pthread_attr_destroy(&attr);
+}
+
 static void *qte_gui_thread(void *opaque)
 {
     struct qte_gui_args *args = static_cast<struct qte_gui_args *>(opaque);
@@ -408,6 +697,10 @@ static void *qte_gui_thread(void *opaque)
 
 extern "C" void qte_gui_start(const char *fb_path, int width, int height)
 {
+    /* The jz_ts feed daemon does not need the window: start it first
+     * so scripted input works even without a display. */
+    qte_tsfeed_start();
+
     bool expected = false;
 
     if (!qte_gui_started.compare_exchange_strong(expected, true)) {

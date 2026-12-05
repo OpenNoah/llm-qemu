@@ -103,6 +103,11 @@ void qte_input_key(uint16_t unicode, uint16_t keycode, uint16_t mods,
                    bool is_press, bool auto_repeat);
 void qte_input_mouse(int x, int y, uint16_t state, int time_ms);
 
+/* Resolved host path for the emulated /dev/jz_ts device node (the
+ * rootfs-relative name when running with -L); process-lifetime
+ * cache.  The Qt GUI's jz_ts feed daemon uses it to find the FIFO. */
+const char *qte_jz_ts_path(void);
+
 /* Host-side Qt GUI for the emulated framebuffer (qte-gui.cpp): a
  * window showing the backing file plus input forwarding.  A weak
  * no-op lives here when the build does not link Qt; qte-gui.cpp
