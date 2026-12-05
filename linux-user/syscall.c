@@ -3280,6 +3280,40 @@ static void trace_unix_socket_access(const char *op, int sockfd,
     }
 }
 
+/* Resolve the pathname of a syscall that touches a QTE server-socket
+ * file.  path() only rewrites names that already exist under the
+ * prefix and caches misses, so it would pin the pre-bind state for
+ * the life of the process (the socket file does not exist under the
+ * prefix until the server binds it).  path_create() instead rewrites
+ * as soon as an ancestor directory exists under the prefix, which is
+ * what the QTE data directory (/tmp/qtembedded-<id>) gives us.
+ * Every other name keeps the normal path() redirection. */
+static const char *qte_socket_or_path(const char *p)
+{
+    if (qte_socket_path(p, strlen(p))) {
+        return path_create(p);
+    }
+    return path(p);
+}
+
+/* Build a host sockaddr_un for @resolved, or NULL if it does not fit
+ * in sun_path.  @outlen receives the bind()/connect() length. */
+static struct sockaddr_un *qte_sockaddr_for(const char *resolved,
+                                            socklen_t *outlen)
+{
+    struct sockaddr_un *un;
+    size_t len = strlen(resolved);
+
+    if (len >= sizeof(un->sun_path)) {
+        return NULL;
+    }
+    un = g_malloc0(sizeof(*un));
+    un->sun_family = AF_UNIX;
+    memcpy(un->sun_path, resolved, len);
+    *outlen = offsetof(struct sockaddr_un, sun_path) + len + 1;
+    return un;
+}
+
 /* do_bind() Must return target values and target errnos. */
 static abi_long do_bind(int sockfd, abi_ulong target_addr,
                         socklen_t addrlen)
@@ -3298,6 +3332,39 @@ static abi_long do_bind(int sockfd, abi_ulong target_addr,
         return ret;
 
     trace_unix_socket_access("bind", sockfd, addr);
+
+    if (((struct sockaddr *)addr)->sa_family == AF_UNIX) {
+        struct sockaddr_un *un = (struct sockaddr_un *)addr;
+        size_t off = offsetof(struct sockaddr_un, sun_path);
+        size_t pathlen = addrlen > (socklen_t)off
+                       ? addrlen - off : 0;
+
+        if (pathlen && qte_socket_path(un->sun_path, pathlen)) {
+            /* The guest's real QWS server (qpe -qws) binds this
+             * path: put the socket file under the emulated root,
+             * where the clients' redirected connect()/stat() look
+             * for it.  The data directory is normally already there
+             * (qws_dataDir() mkdir'ed it); create it anyway so a
+             * bare bind() cannot fail on a missing parent. */
+            const char *resolved = path_create(un->sun_path);
+            socklen_t hostlen;
+            struct sockaddr_un *host = qte_sockaddr_for(resolved,
+                                                        &hostlen);
+
+            if (host) {
+                char *parent = g_path_get_dirname(resolved);
+
+                mkdir(parent, 0700); /* EEXIST fine */
+                g_free(parent);
+                ret = get_errno(bind(sockfd, (struct sockaddr *)host,
+                                     hostlen));
+                g_free(host);
+                return ret;
+            }
+            /* Too long for sun_path: fall through and let the
+             * kernel report ENAMETOOLONG on the guest path. */
+        }
+    }
 
     return get_errno(bind(sockfd, addr, addrlen));
 }
@@ -3320,6 +3387,37 @@ static abi_long do_connect(int sockfd, abi_ulong target_addr,
         return ret;
 
     trace_unix_socket_access("connect", sockfd, addr);
+
+    if (((struct sockaddr *)addr)->sa_family == AF_UNIX) {
+        struct sockaddr_un *un = (struct sockaddr_un *)addr;
+        size_t off = offsetof(struct sockaddr_un, sun_path);
+        size_t pathlen = addrlen > (socklen_t)off
+                       ? addrlen - off : 0;
+
+        if (pathlen && qte_socket_path(un->sun_path, pathlen)) {
+            /* QTE_QWS_MODE=off: the guest's real QWS server (qpe
+             * -qws) bound the socket under the emulated root; try
+             * that path first.  In dummy mode the resolved path is
+             * the marker file (connect fails with ENOTSOCK) and we
+             * fall through to the takeover below. */
+            const char *resolved = path_create(un->sun_path);
+            socklen_t hostlen;
+            struct sockaddr_un *host = qte_sockaddr_for(resolved,
+                                                        &hostlen);
+
+            if (host && resolved != un->sun_path) {
+                ret = get_errno(safe_connect(
+                                    sockfd, (struct sockaddr *)host,
+                                    hostlen));
+                g_free(host);
+                if (ret == 0) {
+                    return 0;
+                }
+            } else {
+                g_free(host);
+            }
+        }
+    }
 
     ret = get_errno(safe_connect(sockfd, addr, addrlen));
 
@@ -10216,7 +10314,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_unlink:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(unlink(path(p)));
+        ret = get_errno(unlink(qte_socket_or_path(p)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10224,7 +10322,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_unlinkat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(unlinkat(arg1, path(p), arg3));
+        ret = get_errno(unlinkat(arg1, qte_socket_or_path(p), arg3));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -10270,7 +10368,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chmod:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chmod(path(p), arg2));
+        ret = get_errno(chmod(qte_socket_or_path(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
