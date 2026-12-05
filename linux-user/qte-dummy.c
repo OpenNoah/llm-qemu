@@ -639,6 +639,206 @@ static int qte_region_rects_used;
  * rect area (index .data = QRect offset), revision bumped like the
  * server's set().  The segment is mapped read-write, so the in-place
  * update is the commit. */
+/* ------------------------------------------------------------------ */
+/* Window stack and allocation (the server-side region manager role)   */
+/* ------------------------------------------------------------------ */
+
+/* The real QWSServer keeps its windows stacked and publishes, for each
+ * window, an ALLOCATION = its requested region minus the regions of
+ * every window stacked above it; the client polls that allocation from
+ * the shared region manager (QETWidget::updateRegion) and uses it to
+ * clip paints and mouse hits.  On show/hide the server also notifies
+ * the windows whose exposed area changed (RegionModified), which is
+ * what repaints the area under a closed dialog.  Publishing a window's
+ * requested region verbatim (the old behaviour) let lower windows paint
+ * over dialogs (ghost widgets) and left dialogs' pixels behind after
+ * they closed (garbled fb after 取消).
+ *
+ * Dev-grade simplifications: a fixed 8-deep stack in registration
+ * order, at most QTE_RECTS_PER_REGION rects per window, allocations
+ * clamped to the same bound, RegionModified sent to the single QWS
+ * connection (all windows belong to one client in practice). */
+#define QTE_WIN_STACK 8
+
+static void qte_region_register(int id, const uint8_t *rects, int nrects);
+
+struct qte_win {
+    int id;
+    uint8_t rects[QTE_RECTS_PER_REGION][16]; /* requested */
+    int nrects;
+    uint8_t alloc[QTE_RECTS_PER_REGION][16]; /* last published */
+    int nalloc;
+    bool published;
+};
+
+static struct qte_win qte_wins[QTE_WIN_STACK];
+static int qte_nwins;
+static struct qte_conn *qte_qws_conn;
+
+static int qte_win_find(int id)
+{
+    for (int i = 0; i < qte_nwins; i++) {
+        if (qte_wins[i].id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Add r minus s to @out (up to cap rects); returns new count. */
+static int qte_sub_rect(uint8_t (*out)[16], int n, int cap,
+                        const uint8_t *r, const uint8_t *s)
+{
+    int x1 = (int)QTE_GET32(r), y1 = (int)QTE_GET32(r + 4);
+    int x2 = (int)QTE_GET32(r + 8), y2 = (int)QTE_GET32(r + 12);
+    int sx1 = (int)QTE_GET32(s), sy1 = (int)QTE_GET32(s + 4);
+    int sx2 = (int)QTE_GET32(s + 8), sy2 = (int)QTE_GET32(s + 12);
+
+    if (sx2 <= x1 || sx1 >= x2 || sy2 <= y1 || sy1 >= y2) {
+        if (n < cap) {
+            memcpy(out[n], r, 16);
+            n++;
+        }
+        return n;
+    }
+    if (sx1 > x1 && n < cap) { /* left */
+        QTE_PUT32(out[n], x1); QTE_PUT32(out[n] + 4, y1);
+        QTE_PUT32(out[n] + 8, sx1); QTE_PUT32(out[n] + 12, y2);
+        n++;
+    }
+    if (sx2 < x2 && n < cap) { /* right */
+        QTE_PUT32(out[n], sx2); QTE_PUT32(out[n] + 4, y1);
+        QTE_PUT32(out[n] + 8, x2); QTE_PUT32(out[n] + 12, y2);
+        n++;
+    }
+    if (sy1 > y1 && n < cap) { /* top */
+        QTE_PUT32(out[n], x1); QTE_PUT32(out[n] + 4, y1);
+        QTE_PUT32(out[n] + 8, x2); QTE_PUT32(out[n] + 12, sy1);
+        n++;
+    }
+    if (sy2 < y2 && n < cap) { /* bottom */
+        QTE_PUT32(out[n], x1); QTE_PUT32(out[n] + 4, sy2);
+        QTE_PUT32(out[n] + 8, x2); QTE_PUT32(out[n] + 12, y2);
+        n++;
+    }
+    return n;
+}
+
+/* Allocation of window @idx = its requested region minus everything
+ * stacked above it. */
+static int qte_win_alloc(int idx, uint8_t (*out)[16], int cap)
+{
+    int n = 0;
+
+    for (int r = 0; r < qte_wins[idx].nrects && n < cap; r++) {
+        memcpy(out[n], qte_wins[idx].rects[r], 16);
+        n++;
+    }
+    for (int above = idx + 1; above < qte_nwins; above++) {
+        for (int s = 0; s < qte_wins[above].nrects; s++) {
+            uint8_t tmp[QTE_RECTS_PER_REGION][16];
+            int tn = 0;
+
+            for (int t = 0; t < n; t++) {
+                tn = qte_sub_rect(tmp, tn, QTE_RECTS_PER_REGION,
+                                  out[t], qte_wins[above].rects[s]);
+            }
+            n = tn;
+        }
+    }
+    return n;
+}
+
+static int qte_rects_eq(const uint8_t (*a)[16], int na,
+                        const uint8_t (*b)[16], int nb)
+{
+    if (na != nb) {
+        return 0;
+    }
+    return memcmp(a, b, (size_t)na * 16) == 0;
+}
+
+/* Recompute every allocation; publish the changed ones to the region
+ * manager and notify their owners with a RegionModified (ack set),
+ * which is what repaints grown areas after a hide. */
+static void qte_win_recompute(void)
+{
+    if (!qte_qws_conn || getenv("QTE_NO_PUBLISH")) {
+        return;
+    }
+    for (int i = 0; i < qte_nwins; i++) {
+        uint8_t alloc[QTE_RECTS_PER_REGION][16];
+        int n = qte_win_alloc(i, alloc, QTE_RECTS_PER_REGION);
+
+        if (qte_wins[i].published &&
+            qte_rects_eq(qte_wins[i].alloc, qte_wins[i].nalloc,
+                         alloc, n)) {
+            continue;
+        }
+        if (qte_wins[i].published && getenv("QTE_NO_SHRINK") &&
+            n < qte_wins[i].nalloc) {
+            /* experiment: skip publishing shrunk allocations */
+            continue;
+        }
+        memcpy(qte_wins[i].alloc, alloc, sizeof(qte_wins[i].alloc));
+        qte_wins[i].nalloc = n;
+        qte_wins[i].published = true;
+        qte_region_register(qte_wins[i].id,
+                            n > 0 ? (const uint8_t *)alloc : NULL, n);
+        /* Non-ack RegionModified: the client only repaints (and
+         * re-reads its allocation) for events WITHOUT the ack bit —
+         * ack=1 events terminate waitForRegionAck() and are ignored
+         * otherwise.  The Region command's echo carries the ack. */
+        qte_send_region_modify(qte_qws_conn, qte_wins[i].id,
+                               n > 0 ? (const uint8_t *)alloc : NULL,
+                               n, false);
+    }
+}
+
+static void qte_win_stack_add(int id, const uint8_t *rects, int nrects)
+{
+    int idx = qte_win_find(id);
+
+    if (idx < 0) {
+        if (qte_nwins >= QTE_WIN_STACK) {
+            return;
+        }
+        idx = qte_nwins++;
+    } else if (idx != qte_nwins - 1) {
+        /* re-shown: move to the top of the stack */
+        struct qte_win moved = qte_wins[idx];
+
+        memmove(&qte_wins[idx], &qte_wins[idx + 1],
+                (size_t)(qte_nwins - 1 - idx) * sizeof(struct qte_win));
+        qte_wins[qte_nwins - 1] = moved;
+        idx = qte_nwins - 1;
+    }
+    qte_wins[idx].id = id;
+    qte_wins[idx].nrects = nrects < QTE_RECTS_PER_REGION ? nrects
+                                                         : QTE_RECTS_PER_REGION;
+    for (int r = 0; r < qte_wins[idx].nrects; r++) {
+        memcpy(qte_wins[idx].rects[r], rects + r * 16, 16);
+    }
+    qte_win_recompute();
+}
+
+static void qte_win_stack_remove(int id)
+{
+    int idx = qte_win_find(id);
+
+    if (idx < 0) {
+        return;
+    }
+    memmove(&qte_wins[idx], &qte_wins[idx + 1],
+            (size_t)(qte_nwins - 1 - idx) * sizeof(struct qte_win));
+    qte_nwins--;
+    /* mark the shifted tail unpublished so it republishes */
+    if (qte_nwins > 0) {
+        qte_wins[qte_nwins - 1].published = false;
+    }
+    qte_win_recompute();
+}
+
 static void qte_region_register(int id, const uint8_t *rects, int nrects)
 {
     uint8_t *data = qte_region_data;
@@ -812,15 +1012,27 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
             } else {
                 nrects = 0;
             }
-            qte_region_register(window, nrects > 0 ? raw : NULL, nrects);
             if (nrects > 0) {
+                qte_win_stack_add(window, raw, nrects);
                 /* Remember the shown window: input events (which the
                  * client resolves via QWidget::find()) address it. */
                 c->winid = window;
+            } else {
+                qte_win_stack_remove(window);
             }
+            /* The ack bit releases the client's waitForRegionAck() on
+             * every region operation — hides included (the real server
+             * acks them; ack=0 here left the client spinning and the
+             * dialog unclosable). */
             qte_send_region_modify(c, window,
                                    nrects > 0 ? raw : NULL, nrects,
-                                   nrects > 0);
+                                   true);
+        }
+        break;
+
+    case 5: /* RegionDestroy */
+        if (simple_len >= 4) {
+            qte_win_stack_remove((int)QTE_GET32(simple));
         }
         break;
 
@@ -964,6 +1176,7 @@ void qte_input_mouse(int x, int y, uint16_t state, int time_ms)
 
     qte_input_push(&e);
 }
+
 
 /* QWSKeyEvent::SimpleData {window, unicode, keycode, modifiers,
  * is_press:1, is_auto_repeat:1}: 16 bytes; the two flag bits share
@@ -1188,6 +1401,9 @@ int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
     c->fd = sv[0];
     c->qws = is_qte;
     c->cid = qte_next_object_id();
+    if (is_qte && !qte_qws_conn) {
+        qte_qws_conn = c; /* publications go to the one QWS client */
+    }
 
     qte_lock();
     qte_active = true;
@@ -1528,6 +1744,39 @@ bool qte_dummy_create_sem(key_t key)
 /* Framebuffer emulation                                               */
 /* ------------------------------------------------------------------ */
 
+/* Write opaque alpha (0xFF) across [off, off+len): the LCD surface has
+ * no transparency, so every byte of the backing file that the guest has
+ * not painted yet must still read as alpha=1.  (Readers - the Qt GUI
+ * and the dump - force alpha again, which also covers pixels the guest
+ * itself writes as transparent.) */
+static void qte_fb_alpha_fill(const char *path, int off, int len)
+{
+    if (len <= 0) {
+        return;
+    }
+    int fd = open(path, O_RDWR);
+
+    if (fd < 0) {
+        return;
+    }
+    uint8_t *buf = g_malloc(4096);
+
+    for (unsigned i = 0; i < sizeof(buf); i += 4) {
+        QTE_PUT32(buf + i, 0xFF000000);
+    }
+    while (len > 0) {
+        ssize_t n = len < (ssize_t)sizeof(buf) ? len : (ssize_t)sizeof(buf);
+
+        if (pwrite(fd, buf, n, off) != n) {
+            break;
+        }
+        off += n;
+        len -= n;
+    }
+    g_free(buf);
+    close(fd);
+}
+
 /* Create the backing file once: a regular file of framebuffer size
  * that stands in for /dev/fb<digits>.  All opens of the device share
  * it, like a real framebuffer shared between clients. */
@@ -1558,6 +1807,9 @@ static bool qte_fb_backing_ensure(void)
         errno = e;
         return false;
     }
+    /* Bytes the guest has not painted yet must still read alpha=1
+     * (before any QTE_FB_PATTERN pre-fill, which is opaque anyway). */
+    qte_fb_alpha_fill(tmpl, 0, qte_fb_mem + 256 * qte_fb_line);
     /* QTE_FB_PATTERN=1: pre-fill with opaque magenta so dumps can
      * distinguish "painted black" from "never painted" (a zeroed
      * 32bpp pixel is transparent black). */
@@ -1725,12 +1977,19 @@ void qte_dummy_fb_resize(int width, int height)
             int fd = open(qte_fb_backing, O_RDWR);
 
             if (fd >= 0) {
-                if (ftruncate(fd, qte_fb_mem + 256 * qte_fb_line) < 0) {
+                off_t old_size = fst.st_size;
+                int new_size = qte_fb_mem + 256 * qte_fb_line;
+
+                if (ftruncate(fd, new_size) < 0) {
                     /* The guest keeps its old mapping; the active
                      * geometry may outrun the file until the next
                      * growth succeeds. */
                     fprintf(stderr, "qemu: QTE dummy: fb grow failed: %s\n",
                             strerror(errno));
+                } else {
+                    /* The grown range must also read alpha=1. */
+                    qte_fb_alpha_fill(qte_fb_backing, old_size,
+                                      new_size - old_size);
                 }
                 close(fd);
             }
