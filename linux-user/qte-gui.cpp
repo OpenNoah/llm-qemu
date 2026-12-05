@@ -484,6 +484,28 @@ static bool qte_tsfeed_burst(const char *fifo, char fmt,
         }
         usleep(10 * 1000); /* the real driver's sampling cadence */
     }
+    /* The guest handler consumes exactly 10-byte records (jz_ts.h
+     * struct ts_event); an A (8-byte) or B (24-byte) record would
+     * shift its parse alignment and desynchronize it for the rest of
+     * the process's life (the surplus bytes are kept in its internal
+     * buffer and every later record then parses misaligned).  Pad
+     * non-J bursts with zero bytes up to a 10-byte boundary so the
+     * alignment always recovers. */
+    if (fmt != 'J' && n > 0) {
+        size_t total = (size_t)n * (fmt == 'A' ? 8 : 24);
+        unsigned char zeros[10];
+
+        memset(zeros, 0, sizeof(zeros));
+        size_t pad = (10 - total % 10) % 10;
+
+        if (pad > 0 && qte_tsfeed_writer(fifo)) {
+            if (write(qte_tsfeed_fd, zeros, pad) != (ssize_t)pad) {
+                close(qte_tsfeed_fd);
+                qte_tsfeed_fd = -1;
+                return false;
+            }
+        }
+    }
     return true;
 }
 
