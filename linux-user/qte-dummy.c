@@ -690,14 +690,21 @@ static int qte_win_find(int id)
     return -1;
 }
 
-/* Add r minus s to @out (up to cap rects); returns new count. */
+/* Add r minus s to @out (up to cap rects); returns new count.
+ * Rectangles are protocol QRects {x, y, w, h} everywhere on the wire
+ * and in the shared region manager (the client's QRegion::setRects()
+ * and QWSRegionManager::region() both read them that way); an
+ * earlier {x1, y1, x2, y2} layout made every non-origin or
+ * multi-rect allocation read back as garbage, so the client painted
+ * with garbage clips (popup menus turned into solid selection blue,
+ * terminal surfaces into palette white). */
 static int qte_sub_rect(uint8_t (*out)[16], int n, int cap,
                         const uint8_t *r, const uint8_t *s)
 {
     int x1 = (int)QTE_GET32(r), y1 = (int)QTE_GET32(r + 4);
-    int x2 = (int)QTE_GET32(r + 8), y2 = (int)QTE_GET32(r + 12);
+    int x2 = x1 + (int)QTE_GET32(r + 8), y2 = y1 + (int)QTE_GET32(r + 12);
     int sx1 = (int)QTE_GET32(s), sy1 = (int)QTE_GET32(s + 4);
-    int sx2 = (int)QTE_GET32(s + 8), sy2 = (int)QTE_GET32(s + 12);
+    int sx2 = sx1 + (int)QTE_GET32(s + 8), sy2 = sy1 + (int)QTE_GET32(s + 12);
 
     if (sx2 <= x1 || sx1 >= x2 || sy2 <= y1 || sy1 >= y2) {
         if (n < cap) {
@@ -708,22 +715,22 @@ static int qte_sub_rect(uint8_t (*out)[16], int n, int cap,
     }
     if (sx1 > x1 && n < cap) { /* left */
         QTE_PUT32(out[n], x1); QTE_PUT32(out[n] + 4, y1);
-        QTE_PUT32(out[n] + 8, sx1); QTE_PUT32(out[n] + 12, y2);
+        QTE_PUT32(out[n] + 8, sx1 - x1); QTE_PUT32(out[n] + 12, y2 - y1);
         n++;
     }
     if (sx2 < x2 && n < cap) { /* right */
         QTE_PUT32(out[n], sx2); QTE_PUT32(out[n] + 4, y1);
-        QTE_PUT32(out[n] + 8, x2); QTE_PUT32(out[n] + 12, y2);
+        QTE_PUT32(out[n] + 8, x2 - sx2); QTE_PUT32(out[n] + 12, y2 - y1);
         n++;
     }
     if (sy1 > y1 && n < cap) { /* top */
         QTE_PUT32(out[n], x1); QTE_PUT32(out[n] + 4, y1);
-        QTE_PUT32(out[n] + 8, x2); QTE_PUT32(out[n] + 12, sy1);
+        QTE_PUT32(out[n] + 8, x2 - x1); QTE_PUT32(out[n] + 12, sy1 - y1);
         n++;
     }
     if (sy2 < y2 && n < cap) { /* bottom */
         QTE_PUT32(out[n], x1); QTE_PUT32(out[n] + 4, sy2);
-        QTE_PUT32(out[n] + 8, x2); QTE_PUT32(out[n] + 12, y2);
+        QTE_PUT32(out[n] + 8, x2 - x1); QTE_PUT32(out[n] + 12, y2 - sy2);
         n++;
     }
     return n;
@@ -793,10 +800,41 @@ static void qte_win_recompute(void)
         /* Non-ack RegionModified: the client only repaints (and
          * re-reads its allocation) for events WITHOUT the ack bit —
          * ack=1 events terminate waitForRegionAck() and are ignored
-         * otherwise.  The Region command's echo carries the ack. */
-        qte_send_region_modify(qte_qws_conn, qte_wins[i].id,
-                               n > 0 ? (const uint8_t *)alloc : NULL,
-                               n, false);
+         * otherwise.  The Region command's echo carries the ack.
+         *
+         * The event's rectangles are sent as one bounding rect, not
+         * the split allocation: the client's repaint path
+         * (repaintDecoration()/repaintHierarchy() over the event
+         * rects) misrepainted windows whose exposed set had been
+         * split by a popup stacking above them (popup menus turned
+         * into solid selection blue, terminal surfaces into palette
+         * white).  The split allocation stays in the region manager
+         * for clip/hit-testing. */
+        if (n > 0) {
+            uint8_t bound[16];
+            int bx1 = INT_MAX, by1 = INT_MAX, bx2 = 0, by2 = 0;
+
+            for (int r = 0; r < n; r++) {
+                int x = (int)QTE_GET32(alloc[r]);
+                int y = (int)QTE_GET32(alloc[r] + 4);
+                int w = (int)QTE_GET32(alloc[r] + 8);
+                int h = (int)QTE_GET32(alloc[r] + 12);
+
+                if (x < bx1) bx1 = x;
+                if (y < by1) by1 = y;
+                if (x + w > bx2) bx2 = x + w;
+                if (y + h > by2) by2 = y + h;
+            }
+            QTE_PUT32(bound, bx1);
+            QTE_PUT32(bound + 4, by1);
+            QTE_PUT32(bound + 8, bx2 - bx1);
+            QTE_PUT32(bound + 12, by2 - by1);
+            qte_send_region_modify(qte_qws_conn, qte_wins[i].id,
+                                   bound, 1, false);
+        } else {
+            qte_send_region_modify(qte_qws_conn, qte_wins[i].id,
+                                   NULL, 0, false);
+        }
     }
 }
 
