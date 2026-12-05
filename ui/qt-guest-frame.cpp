@@ -90,6 +90,49 @@ QtGuestFrame::QtGuestFrame(int idx, QWidget *parent)
     setFocus();
 }
 
+void QtGuestFrame::set_pinned_size(const QSize &s)
+{
+    size_hint = s;
+    /*
+     * Exact match for the lit scale factor's nominal guest area: the
+     * Fixed size policy makes the layout give the frame exactly its
+     * sizeHint (the stretches on either side of it take the
+     * surplus), so it cannot shrink or expand. The minimum/maximum
+     * sizes are deliberately left alone — the policy + sizeHint
+     * carry the constraint.
+     */
+    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    /*
+     * Tell the parent layout the frame's size requirements changed:
+     * re-query the sizeHint and re-run the geometry pass.
+     */
+    updateGeometry();
+}
+
+void QtGuestFrame::set_free_size(const QSize &s)
+{
+    /*
+     * All scale factors deactivated: the frame changes freely. The
+     * sizeHint becomes the nominal 1x guest area (s) and the
+     * MinimumExpanding size policy lets the frame grow to fill the
+     * space available in its cell, never below the 1x size. The
+     * minimum/maximum sizes are deliberately left alone.
+     */
+    size_hint = s;
+    setSizePolicy(QSizePolicy::MinimumExpanding,
+                  QSizePolicy::MinimumExpanding);
+    /*
+     * Tell the parent layout the frame's size requirements changed:
+     * re-query the sizeHint and re-run the geometry pass.
+     */
+    updateGeometry();
+}
+
+QSize QtGuestFrame::sizeHint() const
+{
+    return size_hint;
+}
+
 QRect QtGuestFrame::image_rect(const QSize &win_size, const QSize &img_size)
 {
     QRect a(0, 0, win_size.width(), win_size.height());

@@ -56,6 +56,36 @@ public:
     QtGuestFrame(int idx, QWidget *parent);
 
     /*
+     * The frame's layout size, in one call (size policy + sizeHint
+     * + updateGeometry(); the minimum/maximum sizes are never
+     * touched; the display window's keypad layout adds the frame to
+     * the middle HBox with the only stretch factor, flanked by
+     * stretches).
+     *
+     * set_pinned_size(s): Fixed size policy, hint = s — the frame
+     * exactly matches the lit scale factor's nominal guest area: it
+     * cannot shrink or expand, and the stretches on either side of
+     * it take the surplus, centering it between the side columns.
+     *
+     * set_free_size(s): MinimumExpanding size policy, hint = s (the
+     * caller passes the nominal 1x guest area) — the frame changes
+     * freely, growing to fill the space available in its cell,
+     * never below the 1x size. Used when all scale factors are
+     * deactivated (the lit factor was re-clicked); a scale button
+     * click re-pins it.
+     */
+    void set_pinned_size(const QSize &s);
+    void set_free_size(const QSize &s);
+
+    /*
+     * The frame's current layout size (set_pinned_size()/
+     * set_free_size()): the display window reads it to restore the
+     * frame's previous policy across a two-commit scale transition
+     * (see QtDisplayWindow::apply_scale()).
+     */
+    QSize layout_size() const { return size_hint; }
+
+    /*
      * Letterboxed image rectangle for a @img_size image in a window of
      * @win_size (single definition, shared with the input mapping).
      */
@@ -69,6 +99,9 @@ public:
     void selftest_tap();
 
 protected:
+    /* The frame's layout size (set_pinned_size()/set_free_size()). */
+    QSize sizeHint() const override;
+
     void paintEvent(QPaintEvent *ev) override;
     void keyPressEvent(QKeyEvent *ev) override;
     void keyReleaseEvent(QKeyEvent *ev) override;
@@ -86,6 +119,8 @@ private:
 
     int idx;
     QPoint last_pos;
+    /* The frame's sizeHint (set_pinned_size()/set_free_size()). */
+    QSize size_hint;
 };
 
 #endif /* QEMU_QT_GUEST_FRAME_H */
