@@ -5835,6 +5835,26 @@ static abi_long do_ioctl(int fd, int cmd, abi_long arg)
         return 0;
     }
 
+    /* Emulated OSS audio: answer the SNDCTL_DSP_* ioctls for the
+     * silent-sink fds; unknown commands fall through as ENOTTY. */
+    if (qte_dsp_is(fd)) {
+        size_t bufsize = qte_dsp_ioctl_bufsize(cmd);
+        void *dspbuf = NULL;
+
+        if (bufsize > 0) {
+            dspbuf = lock_user(VERIFY_WRITE, arg, bufsize, 1);
+            if (!dspbuf) {
+                return -TARGET_EFAULT;
+            }
+        }
+        bool handled = qte_dsp_ioctl(cmd, dspbuf);
+
+        if (dspbuf) {
+            unlock_user(dspbuf, arg, 0);
+        }
+        return handled ? 0 : -TARGET_ENOTTY;
+    }
+
     ie = ioctl_entries;
     for(;;) {
         if (ie->target_cmd == 0) {
@@ -9003,6 +9023,16 @@ int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
      * client's mmap-based drawing lands somewhere real. */
     if (qte_dummy_active() && qte_fb_path(pathname)) {
         fd = qte_dummy_fb_open(flags, mode);
+        if (fd >= 0) {
+            return fd;
+        }
+    }
+
+    /* Emulated OSS audio: /dev/dsp<digits> becomes a silent sink so
+     * the guest's media libraries initialize audio without failing
+     * their device probes (see qte_dsp_* in qte-dummy.c). */
+    if (qte_dsp_path(pathname)) {
+        fd = qte_dsp_open(flags, mode);
         if (fd >= 0) {
             return fd;
         }

@@ -91,6 +91,23 @@ bool qte_dummy_create_sem(key_t key);
 int  qte_dummy_fb_open(int flags, mode_t mode);
 bool qte_dummy_fb_is(int fd);
 
+/* Emulated OSS audio device: /dev/dsp and /dev/dsp<digits> opens
+ * become a silent sink (the host's /dev/null) while
+ * qte_dummy_active().  The guest's media libraries (libplayer,
+ * librecorder, libTTS, ...) otherwise fail their open retries and
+ * spam "/dev/dsp: No such file or directory".  qte_dsp_open()
+ * returns the sink fd, or -1 to fall through to the real open.
+ * qte_dsp_is() recognizes such fds by identity (host /dev/null's
+ * st_dev/st_ino); qte_dsp_ioctl() answers the SNDCTL_DSP_* family
+ * with plausible values (accept any format/rate, report a full
+ * silent buffer) and returns false for commands it does not know,
+ * which the caller passes on as ENOTTY. */
+bool qte_dsp_path(const char *path);
+int  qte_dsp_open(int flags, mode_t mode);
+bool qte_dsp_is(int fd);
+size_t qte_dsp_ioctl_bufsize(unsigned long cmd);
+bool qte_dsp_ioctl(unsigned long cmd, void *buf);
+
 /* Input injection for the QWS client, from the Qt GUI (qte-gui.cpp):
  * key and mouse events are queued and delivered by the serving thread
  * to the client's registered top-level window.  @mods/@state carry

@@ -2555,6 +2555,185 @@ bool qte_dummy_fb_ioctl(unsigned long cmd, void *buf)
         return true;
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* Emulated OSS audio device (/dev/dsp, /dev/dsp<digits>)              */
+/* ------------------------------------------------------------------ */
+
+/* The device's media libraries (libplayer, librecorder, libTTS, ...)
+ * talk to the vendor kernel's OSS layer through /dev/dsp and
+ * /dev/dsp0; with no such node they fail their open retries and spam
+ * "/dev/dsp: No such file or directory".  Emulate the node as a
+ * silent sink: writes go to the host's /dev/null, reads see EOF,
+ * and the SNDCTL_DSP_* ioctls are answered with plausible values so
+ * the audio stacks initialize and "play" silence. */
+
+bool qte_dsp_path(const char *path)
+{
+    if (strncmp(path, "/dev/dsp", 8) != 0) {
+        return false;
+    }
+    for (const char *p = path + 8; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+int qte_dsp_open(int flags, mode_t mode)
+{
+    (void)mode;
+    if (!qte_dummy_active() || !qte_dummy_enabled()) {
+        return -1;
+    }
+    int fd = open("/dev/null", flags, 0);
+
+    if (fd < 0) {
+        return -1;
+    }
+    if (qte_debug()) {
+        fprintf(stderr, "qemu: QTE: /dev/dsp emulated as a silent sink\n");
+    }
+    return fd;
+}
+
+/* Recognize fds that refer to the silent sink by (st_dev, st_ino),
+ * the same identity scheme qte_dummy_fb_is() uses, so the answer
+ * stays correct across fd reuse. */
+bool qte_dsp_is(int fd)
+{
+    struct stat fst, bst;
+
+    if (!qte_dummy_enabled()) {
+        return false;
+    }
+    if (fstat(fd, &fst) < 0 || stat("/dev/null", &bst) < 0) {
+        return false;
+    }
+    return fst.st_dev == bst.st_dev && fst.st_ino == bst.st_ino;
+}
+
+/* SNDCTL_DSP_* ioctl numbers, from include/linux/soundcard.h
+ * (_SIOWR/_SIOR/_SIOW encodings of 'P' = 0x50). */
+#define QTE_DSP_RESET       0x5000
+#define QTE_DSP_SYNC        0x5001
+#define QTE_DSP_SPEED       0xC0045002
+#define QTE_DSP_STEREO      0xC0045003
+#define QTE_DSP_GETBLKSIZE  0xC0045004
+#define QTE_DSP_SETFMT      0xC0045005
+#define QTE_DSP_CHANNELS    0xC0045006
+#define QTE_DSP_POST        0x5008
+#define QTE_DSP_SUBDIVIDE   0xC0045009
+#define QTE_DSP_SETFRAG     0xC004500A
+#define QTE_DSP_GETFMTS     0x8004500B
+#define QTE_DSP_GETOSPACE   0x8010500C
+#define QTE_DSP_GETISPACE   0x8010500D
+#define QTE_DSP_NONBLOCK    0x500E
+#define QTE_DSP_GETCAPS     0x8004500F
+#define QTE_DSP_GETTRIGGER  0x80045010
+#define QTE_DSP_SETTRIGGER  0x40045010
+#define QTE_DSP_GETIPTR     0x800C5011
+#define QTE_DSP_GETOPTR     0x800C5012
+#define QTE_DSP_SETSYNCRO   0x5015
+#define QTE_DSP_SETDUPLEX   0x5016
+#define QTE_DSP_GETODELAY   0x80045017
+
+size_t qte_dsp_ioctl_bufsize(unsigned long cmd)
+{
+    switch (cmd) {
+    case QTE_DSP_SPEED:
+    case QTE_DSP_STEREO:
+    case QTE_DSP_GETBLKSIZE:
+    case QTE_DSP_SETFMT:
+    case QTE_DSP_CHANNELS:
+    case QTE_DSP_SUBDIVIDE:
+    case QTE_DSP_SETFRAG:
+    case QTE_DSP_GETFMTS:
+    case QTE_DSP_GETCAPS:
+    case QTE_DSP_GETTRIGGER:
+    case QTE_DSP_GETODELAY:
+        return sizeof(int);
+    case QTE_DSP_GETOSPACE:
+    case QTE_DSP_GETISPACE:
+        return 16;  /* audio_buf_info */
+    case QTE_DSP_GETIPTR:
+    case QTE_DSP_GETOPTR:
+        return 12;  /* count_info */
+    default:
+        return 0;
+    }
+}
+
+bool qte_dsp_ioctl(unsigned long cmd, void *buf)
+{
+    int *i = buf;
+
+    switch (cmd) {
+    /* fire-and-forget controls and format/rate negotiation: the
+     * sink accepts anything, echoing the request back where the
+     * protocol returns it. */
+    case QTE_DSP_RESET:
+    case QTE_DSP_SYNC:
+    case QTE_DSP_POST:
+    case QTE_DSP_NONBLOCK:
+    case QTE_DSP_SETSYNCRO:
+    case QTE_DSP_SETDUPLEX:
+    case QTE_DSP_SETTRIGGER:
+    case QTE_DSP_STEREO:
+    case QTE_DSP_CHANNELS:
+    case QTE_DSP_SUBDIVIDE:
+    case QTE_DSP_SETFRAG:
+    case QTE_DSP_SETFMT:
+        return true;
+    case QTE_DSP_SPEED:
+        if (i) {
+            if (*i < 8000) {
+                *i = 8000;
+            } else if (*i > 48000) {
+                *i = 48000;
+            }
+        }
+        return true;
+    case QTE_DSP_GETBLKSIZE:
+        if (i) {
+            *i = 1024;
+        }
+        return true;
+    case QTE_DSP_GETFMTS:
+        if (i) {
+            /* AFMT_S8 | AFMT_S16_LE */
+            *i = 0x00000050;
+        }
+        return true;
+    case QTE_DSP_GETOSPACE:
+    case QTE_DSP_GETISPACE:
+        if (buf) {
+            int *a = buf;  /* audio_buf_info */
+
+            a[0] = 16;        /* fragments available */
+            a[1] = 16;        /* fragstotal */
+            a[2] = 4096;      /* fragsize */
+            a[3] = 16 * 4096; /* bytes available */
+        }
+        return true;
+    case QTE_DSP_GETCAPS:
+    case QTE_DSP_GETTRIGGER:
+    case QTE_DSP_GETODELAY:
+        if (i) {
+            *i = 0;
+        }
+        return true;
+    case QTE_DSP_GETIPTR:
+    case QTE_DSP_GETOPTR:
+        if (buf) {
+            memset(buf, 0, 12); /* count_info: bytes, blocks, ptr */
+        }
+        return true;
+    default:
+        return false;
+    }
+}
 /* ------------------------------------------------------------------ */
 /* Qt GUI fallbacks                                                    */
 /* ------------------------------------------------------------------ */
