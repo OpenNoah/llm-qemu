@@ -14,7 +14,8 @@
  *    C/A/B/G keys (right), and the bottom-shell QWERTY block
  *    below. The (lock-protected) guest framebuffer is drawn by a
  *    dedicated child widget, QtGuestFrame (qt-guest-frame.{h,cpp}),
- *    letterboxed and sized by QEMU_QT_SCALE (default 2): the guest
+ *    letterboxed and sized by the scale factor (the screen's HiDPI
+ *    ratio at startup, the 1x..4x buttons change it): the guest
  *    frame is a nominal 320x240 guest area (hardcoded for now)
  *    occupying N times that in *physical* monitor pixels (the Qt
  *    logical size divides by the screen's device pixel ratio),
@@ -558,9 +559,9 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
      * Click the button for the initial scale factor: the click
      * emits the button's signals, and the buttonToggled handler
      * (connected above) drives the initial sizing — the same path
-     * a factor click takes. A factor without a button
-     * (QEMU_QT_SCALE above 4) has no signal to send, so size it
-     * directly.
+     * a factor click takes. A factor without a button has no
+     * signal to send, so size it directly (a guard; the default
+     * factor always has one).
      */
     if (QAbstractButton *cur = scale_group->button(scale)) {
         cur->click();
@@ -924,16 +925,6 @@ void QtGuiController::selftest_timeout()
  */
 void qt_bridge_gui_start(void)
 {
-    int scale = 2;
-    const char *env = getenv("QEMU_QT_SCALE");
-
-    if (env) {
-        scale = atoi(env);
-    }
-    if (scale < 1) {
-        scale = 1;
-    }
-
     /*
      * Request an opaque (no-alpha) surface: on X11 the window is
      * XRGB8888. On Wayland the shm backing store takes the *screen's*
@@ -960,6 +951,23 @@ void qt_bridge_gui_start(void)
     static int argc = 1;
     static char *argv[] = { (char *)app_name, nullptr };
     qt_app = new QApplication(argc, argv);
+
+    /*
+     * The initial scale factor follows the screen's HiDPI ratio:
+     * the guest frame then occupies the nominal 320x240 area in
+     * *logical* pixels (physical = dpr x nominal — one guest pixel
+     * per dpr x dpr monitor pixels), rounded to the nearest button
+     * factor and clamped to 1x..4x. Fall back to 2x when there is
+     * no screen (or a broken dpr). The 1x..4x buttons in the
+     * management row change it at runtime.
+     */
+    int scale = 2;
+    if (QScreen *scr = qt_app->primaryScreen()) {
+        double dpr = scr->devicePixelRatio();
+        if (dpr > 0.0) {
+            scale = qBound(1, (int)qRound(dpr), 4);
+        }
+    }
     qt_controller = new QtGuiController(scale);
 
     if (getenv("QEMU_QT_DEBUG")) {
@@ -971,6 +979,7 @@ void qt_bridge_gui_start(void)
                 scr->availableGeometry().width(),
                 scr->availableGeometry().height());
         }
+        fprintf(stderr, "QEMU_QT: initial scale factor %dx\n", scale);
     }
 }
 
