@@ -373,6 +373,27 @@ out:
     return ret;
 }
 
+bool path_prefix_active(void)
+{
+    return base != NULL;
+}
+
+char *path_prefix_unresolved(const char *name)
+{
+    char *full;
+    struct stat st;
+
+    if (!base || !name || name[0] != '/') {
+        return NULL;
+    }
+    full = g_build_filename(base, name, NULL);
+    if (lstat(full, &st) == 0) {
+        return full;
+    }
+    g_free(full);
+    return NULL;
+}
+
 /* Look for path in emulation dir, otherwise return name. */
 const char *path(const char *name)
 {
@@ -381,6 +402,56 @@ const char *path(const char *name)
 
     /* Only do absolute paths: quick and dirty, but should mostly be OK.  */
     if (!base || !name || name[0] != '/') {
+        return name;
+    }
+
+    /* Two families of paths must never fall back to the host:
+     *
+     * - Locale and character-set data is architecture-specific: a
+     *   host fallback would hand the guest's old glibc modern x86
+     *   locale data (abort in _nl_intern_locale_data) or let it
+     *   dlopen() host gconv modules.
+     * - System binary directories: the host's /usr/bin/ls & friends
+     *   are same-named but wrong-architecture.  A fallback makes
+     *   them visible to guest stat()/open()/execve() (a shell PATH
+     *   search then "finds" and tries to run the host binary), so
+     *   these prefixes redirect unconditionally as well.
+     *
+     * In both families a file missing from the rootfs is then a
+     * plain ENOENT for the guest, which is the correct device
+     * semantics (glibc stays in the C locale, a shell moves on to
+     * its next PATH entry).  Host-only trees (/opt SDK, /proc,
+     * /etc, ...) keep the lenient fallback. */
+    {
+        bool force = !strncmp(name, "/usr/lib/locale", 15) ||
+                     !strncmp(name, "/usr/share/locale", 17) ||
+                     !strncmp(name, "/usr/lib/gconv", 13) ||
+                     !strncmp(name, "/bin/", 5) ||
+                     !strncmp(name, "/sbin/", 6) ||
+                     !strncmp(name, "/usr/bin/", 9) ||
+                     !strncmp(name, "/usr/sbin/", 10) ||
+                     !strncmp(name, "/usr/local/bin/", 15);
+
+        if (force) {
+            char *forced = g_build_filename(base, name, NULL);
+
+            qemu_mutex_lock(&lock);
+            g_hash_table_insert(hash, g_strdup(name), forced);
+            qemu_mutex_unlock(&lock);
+            return forced;
+        }
+    }
+
+    /* Pseudo-terminals stay on the host's /dev: the rootfs /dev is a
+     * stub image whose empty /dev/pts directory answers statfs with
+     * the wrong magic, making apps fall back to obsolete /dev/pty*
+     * naming that exists on neither side (embeddedkonsole then forks
+     * its shell with fd -1).  Never redirect these into the prefix. */
+    if (!strncmp(name, "/dev/", 5) &&
+        (!strncmp(name + 5, "ptmx", 4) ||
+         !strncmp(name + 5, "pts", 3) ||
+         !strncmp(name + 5, "pty", 3) ||
+         !strncmp(name + 5, "tty", 3))) {
         return name;
     }
 

@@ -1,6 +1,8 @@
 #ifndef QEMU_PATH_H
 #define QEMU_PATH_H
 
+#include <stdbool.h>
+
 void init_paths(const char *prefix);
 const char *path(const char *pathname);
 /* Strip the prefix installed by init_paths() from a host pathname.
@@ -18,5 +20,14 @@ const char *path_create(const char *name);
  * readlink() sees the symlink itself (not its target).
  */
 const char *path_readlink(const char *name);
+/* True when init_paths() installed a prefix (-L). */
+bool path_prefix_active(void);
+/* The prefix path for @name *without* resolving guest symlinks, or
+ * NULL if no prefix is set or the path does not exist under it.
+ * Unlike path(), a result keeps the guest-visible basename: multi-call
+ * binaries (busybox) pick their applet from the basename of argv[0],
+ * so a symlink-resolved name like ".../bin/busybox" would lose it.
+ */
+char *path_prefix_unresolved(const char *name);
 
 #endif
