@@ -67,11 +67,39 @@
  * follow the new size. */
 #define QTE_FB_WIDTH_DEF  320
 #define QTE_FB_HEIGHT_DEF 240
+/* QTE_FB_W/QTE_FB_H override the default geometry: the real device is
+ * portrait 240x320, and QtPalmtop windows (e.g. rmanager's, 265 px
+ * tall) overflow a 240 px height and paint off the end of the
+ * framebuffer (QGfxRaster drawLine out of the mapping -> SIGSEGV). */
+static int qte_fb_env(const char *name, int dflt)
+{
+    const char *s = getenv(name);
+    int v;
+
+    if (!s || !s[0] || sscanf(s, "%d", &v) != 1 || v < 64 || v > 4096) {
+        return dflt;
+    }
+    return v;
+}
 static int qte_fb_w    = QTE_FB_WIDTH_DEF;
 static int qte_fb_h    = QTE_FB_HEIGHT_DEF;
 static int qte_fb_line = QTE_FB_WIDTH_DEF * (QTE_FB_BPP / 8);
 static int qte_fb_mem  = QTE_FB_WIDTH_DEF * (QTE_FB_BPP / 8) *
                          QTE_FB_HEIGHT_DEF;
+static bool qte_fb_geo_init_done;
+
+/* Apply QTE_FB_W/QTE_FB_H once, before the geometry is used. */
+static void qte_fb_geo_init(void)
+{
+    if (qte_fb_geo_init_done) {
+        return;
+    }
+    qte_fb_geo_init_done = true;
+    qte_fb_w = qte_fb_env("QTE_FB_W", QTE_FB_WIDTH_DEF);
+    qte_fb_h = qte_fb_env("QTE_FB_H", QTE_FB_HEIGHT_DEF);
+    qte_fb_line = qte_fb_w * (QTE_FB_BPP / 8);
+    qte_fb_mem = qte_fb_line * qte_fb_h;
+}
 /* Bumped on every resize; each QWS connection remembers the last
  * sequence it announced so the serving thread can push the new
  * MaxWindowRect to it. */
@@ -1135,6 +1163,7 @@ int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
     if (!qte_dummy_enabled()) {
         return -1;
     }
+    qte_fb_geo_init();
 
     bool is_qte = qte_is_qte_pipe(sun_path, pathlen);
     if (!is_qte && !qte_is_sound_pipe(sun_path, pathlen)) {
@@ -1515,7 +1544,13 @@ static bool qte_fb_backing_ensure(void)
         g_free(tmpl);
         return false;
     }
-    if (ftruncate(fd, qte_fb_mem) < 0) {
+    /* Slack rows past the active geometry: QtPalmtop windows can be
+     * taller than the screen (rmanager's is 265 px on a 240 px panel)
+     * and Qt2's raster driver paints them without clipping; on the
+     * real device those writes land in fb memory slack.  Give the
+     * backing file (and the smem_len the client mmaps) the same slack
+     * so an out-of-range paint cannot fault. */
+    if (ftruncate(fd, qte_fb_mem + 256 * qte_fb_line) < 0) {
         int e = errno;
         close(fd);
         unlink(tmpl);
@@ -1644,7 +1679,7 @@ static void qte_fb_fill_fix(void *buf)
     memset(&f, 0, sizeof(f));
     memcpy(f.id, "QEMU QTE FB", 11);
     f.smem_start = 0;
-    f.smem_len = qte_fb_mem;
+    f.smem_len = qte_fb_mem + 256 * qte_fb_line; /* incl. slack */
     f.type = 0;            /* FB_TYPE_PACKED_PIXELS */
     f.type_aux = 0;
     f.visual = 2;          /* FB_VISUAL_TRUECOLOR */
@@ -1685,11 +1720,12 @@ void qte_dummy_fb_resize(int width, int height)
     if (qte_fb_backing) {
         struct stat fst;
 
-        if (stat(qte_fb_backing, &fst) == 0 && fst.st_size < qte_fb_mem) {
+        if (stat(qte_fb_backing, &fst) == 0 &&
+            fst.st_size < qte_fb_mem + 256 * qte_fb_line) {
             int fd = open(qte_fb_backing, O_RDWR);
 
             if (fd >= 0) {
-                if (ftruncate(fd, qte_fb_mem) < 0) {
+                if (ftruncate(fd, qte_fb_mem + 256 * qte_fb_line) < 0) {
                     /* The guest keeps its old mapping; the active
                      * geometry may outrun the file until the next
                      * growth succeeds. */
