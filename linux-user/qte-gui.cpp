@@ -152,6 +152,7 @@ public:
 
 protected:
     void paintEvent(QPaintEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -159,26 +160,57 @@ protected:
     void keyReleaseEvent(QKeyEvent *event) override;
 
 private:
+    void sync_geometry();
     void send_key(QKeyEvent *event, bool press);
     void send_mouse(QPoint pos, uint16_t state);
     int fb_x(int px) const;
     int fb_y(int py) const;
 
     int fd;
+    int scale;
     int w, h;
     QByteArray fb;
     QImage img;
 };
 
-FbView::FbView(const char *fb_path, int width, int height, int scale)
-    : fd(-1), w(width), h(height),
+FbView::FbView(const char *fb_path, int width, int height, int scale_)
+    : fd(-1), scale(scale_), w(width), h(height),
       fb(width * height * 4, '\0'), img(width, height, QImage::Format_ARGB32)
 {
     fd = open(fb_path, O_RDONLY | O_CLOEXEC);
-    setFixedSize(width * scale, height * scale);
+    /* Resizable on purpose: dragging the window resizes the emulated
+     * framebuffer (resizeEvent() -> qte_dummy_fb_resize()).  The guest
+     * app was not designed for a changing screen, so expect glitches. */
+    setMinimumSize(80 * scale_, 60 * scale_);
+    resize(width * scale_, height * scale_);
     setFocusPolicy(Qt::StrongFocus);
+    sync_geometry();
+}
+
+/* Adopt the current emulated geometry (the dummy server owns it). */
+void FbView::sync_geometry()
+{
+    int gw, gh, gl;
+
+    if (!qte_dummy_fb_geometry(&gw, &gh, &gl)) {
+        return;
+    }
+    w = gw;
+    h = gh;
+    fb.resize(gl * h);
     setWindowTitle(QStringLiteral("qemu-mipsel Qt/Embedded framebuffer "
-                                  "(%1x%2)").arg(width).arg(height));
+                                  "(%1x%2)").arg(w).arg(h));
+}
+
+/* Window resized: tell the emulated display, then repaint.  The
+ * logical size maps 1:1 to framebuffer pixels at the GUI scale. */
+void FbView::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    qte_dummy_fb_resize(qMax(64, event->size().width() / scale),
+                        qMax(48, event->size().height() / scale));
+    sync_geometry();
+    update();
 }
 
 /* Pull the current backing file into img; false once it is gone. */
@@ -186,6 +218,7 @@ bool FbView::refresh()
 {
     ssize_t off = 0;
 
+    sync_geometry();
     if (fd < 0) {
         return false;
     }

@@ -116,4 +116,13 @@ void qte_gui_stop(void);
 size_t qte_dummy_fb_ioctl_bufsize(unsigned long cmd);
 bool qte_dummy_fb_ioctl(unsigned long cmd, void *buf);
 
+/* Runtime framebuffer geometry (the host Qt GUI window is resizable):
+ * qte_dummy_fb_resize() switches the active geometry and makes the
+ * serving thread announce the new size with a MaxWindowRect event;
+ * qte_dummy_fb_geometry() reads it back for display/input mapping.
+ * The backing file only ever grows (the guest's mmap of the old
+ * geometry must stay valid). */
+void qte_dummy_fb_resize(int width, int height);
+bool qte_dummy_fb_geometry(int *width, int *height, int *line_len);
+
 #endif /* QEMU_QTE_DUMMY_H */

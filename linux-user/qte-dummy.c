@@ -58,11 +58,24 @@
  * writers truncate it ((ushort*)l)[x] = pixel & 0xffff, i.e. (G<<8)|B
  * instead of rgb565 — only pixmap blits (clut path) convert properly.
  * At 32 bpp the writers store the QRgb directly: ((QRgb*)l)[x] = pixel. */
-#define QTE_FB_WIDTH      320
-#define QTE_FB_HEIGHT     240
 #define QTE_FB_BPP        32
-#define QTE_FB_LINE_LEN   (QTE_FB_WIDTH * QTE_FB_BPP / 8)
-#define QTE_FB_MEM_SIZE   (QTE_FB_LINE_LEN * QTE_FB_HEIGHT)
+/* Default geometry.  The active geometry is mutable at run time: the
+ * host Qt GUI window is resizable and reports new sizes through
+ * qte_dummy_fb_resize().  The backing file only ever grows (the
+ * guest's existing mmap of the older geometry must stay valid), while
+ * the geometry, the ioctl answers and the MaxWindowRect notifications
+ * follow the new size. */
+#define QTE_FB_WIDTH_DEF  320
+#define QTE_FB_HEIGHT_DEF 240
+static int qte_fb_w    = QTE_FB_WIDTH_DEF;
+static int qte_fb_h    = QTE_FB_HEIGHT_DEF;
+static int qte_fb_line = QTE_FB_WIDTH_DEF * (QTE_FB_BPP / 8);
+static int qte_fb_mem  = QTE_FB_WIDTH_DEF * (QTE_FB_BPP / 8) *
+                         QTE_FB_HEIGHT_DEF;
+/* Bumped on every resize; each QWS connection remembers the last
+ * sequence it announced so the serving thread can push the new
+ * MaxWindowRect to it. */
+static unsigned qte_fb_resize_seq;
 
 /* QWSDisplayData::init(): the client attaches to the server's shared
  * segment; the real server creates it with qwsSharedRamSize bytes. */
@@ -425,6 +438,9 @@ struct qte_conn {
      * (QWSRegionCommand's window field); input events are addressed
      * with it so the client's QWidget::find() resolves them. */
     int winid;
+    /* Last framebuffer resize sequence announced to this connection
+     * (qte_fb_resize_seq): a mismatch means a MaxWindowRect is due. */
+    unsigned resize_seq;
 };
 
 /* Write @n bytes, surviving partial writes and EINTR. */
@@ -543,8 +559,8 @@ static void qte_send_max_window_rect(struct qte_conn *c)
     QTE_PUT32(simple, 0);                  /* window: unused */
     QTE_PUT32(simple + 4, 0);              /* x1 */
     QTE_PUT32(simple + 8, 0);              /* y1 */
-    QTE_PUT32(simple + 12, QTE_FB_WIDTH);  /* x2 */
-    QTE_PUT32(simple + 16, QTE_FB_HEIGHT); /* y2 */
+    QTE_PUT32(simple + 12, qte_fb_w);  /* x2 */
+    QTE_PUT32(simple + 16, qte_fb_h);  /* y2 */
     qte_send_frame(c->fd, QTE_EV_MAX_WINDOW_RECT, simple,
                    sizeof(simple), NULL, 0);
 }
@@ -959,6 +975,13 @@ static void qte_pump_input(struct qte_conn *c)
     if (!c->qws) {
         return;
     }
+    /* A framebuffer resize (host window drag) is announced as a new
+     * MaxWindowRect, the one event the client uses to re-measure the
+     * display after start-up. */
+    if (c->resize_seq != qte_fb_resize_seq) {
+        c->resize_seq = qte_fb_resize_seq;
+        qte_send_max_window_rect(c);
+    }
     for (;;) {
         struct qte_input_evt e;
 
@@ -1064,6 +1087,7 @@ static void *qte_dummy_serve(void *opaque)
         for (int i = 0; i < QTE_PREPROVISION_OBJECTS; i++) {
             qte_send_creation(c, qte_next_object_id());
         }
+        c->resize_seq = qte_fb_resize_seq; /* handshake covered it */
     }
     qte_command_loop(c);
     close(c->fd);
@@ -1149,8 +1173,13 @@ static void qte_dump_backing(const char *dest)
                 dest, strerror(errno));
         goto out;
     }
-    buf = g_malloc(QTE_FB_MEM_SIZE);
-    while ((n = read(src, buf, QTE_FB_MEM_SIZE)) > 0) {
+    int mem = qte_fb_mem; /* snapshot: a concurrent resize must not
+                           * outgrow the allocation */
+    ssize_t left = mem;   /* the backing file only grows; dump exactly
+                           * the active geometry, not the whole file */
+    buf = g_malloc(mem);
+    while (left > 0 && (n = read(src, buf, left)) > 0) {
+        left -= n;
         ssize_t written = 0;
         ssize_t i;
 
@@ -1454,7 +1483,7 @@ static bool qte_fb_backing_ensure(void)
         g_free(tmpl);
         return false;
     }
-    if (ftruncate(fd, QTE_FB_MEM_SIZE) < 0) {
+    if (ftruncate(fd, qte_fb_mem) < 0) {
         int e = errno;
         close(fd);
         unlink(tmpl);
@@ -1472,7 +1501,7 @@ static bool qte_fb_backing_ensure(void)
         for (unsigned i = 0; i < sizeof(buf); i += 4) {
             QTE_PUT32(buf + i, pat);
         }
-        ssize_t left = QTE_FB_MEM_SIZE;
+        ssize_t left = qte_fb_mem;
         uint8_t *p = buf;
 
         while (left > 0) {
@@ -1500,7 +1529,7 @@ static bool qte_fb_backing_ensure(void)
     const char *gui = g_getenv("QEMU_QTE_GUI");
 
     if (gui && gui[0] && strcmp(gui, "0") != 0) {
-        qte_gui_start(qte_fb_backing, QTE_FB_WIDTH, QTE_FB_HEIGHT);
+        qte_gui_start(qte_fb_backing, qte_fb_w, qte_fb_h);
     }
     return true;
 }
@@ -1520,8 +1549,8 @@ int qte_dummy_fb_open(int flags, mode_t mode)
     }
     fprintf(stderr,
             "qemu: QTE dummy framebuffer: /dev/fb<digits> backed by "
-            "'%s' (%dx%dx%d)\n", qte_fb_backing, QTE_FB_WIDTH,
-            QTE_FB_HEIGHT, QTE_FB_BPP);
+            "'%s' (%dx%dx%d)\n", qte_fb_backing, qte_fb_w,
+            qte_fb_h, QTE_FB_BPP);
     return fd;
 }
 
@@ -1544,18 +1573,19 @@ bool qte_dummy_fb_is(int fd)
     return fst.st_dev == bst.st_dev && fst.st_ino == bst.st_ino;
 }
 
-/* Fill the guest-layout variable-screen info: 320x240, 32 bpp ARGB
- * (the device's format), no margins or timing (nothing reads them on
- * the client side; the values mirror a plausible packed-pixel panel). */
+/* Fill the guest-layout variable-screen info: the current geometry,
+ * 32 bpp ARGB (the device's format), no margins or timing (nothing
+ * reads them on the client side; the values mirror a plausible
+ * packed-pixel panel). */
 static void qte_fb_fill_var(void *buf)
 {
     qte_fb_var_screeninfo v;
 
     memset(&v, 0, sizeof(v));
-    v.xres = QTE_FB_WIDTH;
-    v.yres = QTE_FB_HEIGHT;
-    v.xres_virtual = QTE_FB_WIDTH;
-    v.yres_virtual = QTE_FB_HEIGHT;
+    v.xres = qte_fb_w;
+    v.yres = qte_fb_h;
+    v.xres_virtual = qte_fb_w;
+    v.yres_virtual = qte_fb_h;
     v.xoffset = 0;
     v.yoffset = 0;
     v.bits_per_pixel = QTE_FB_BPP;
@@ -1582,18 +1612,82 @@ static void qte_fb_fill_fix(void *buf)
     memset(&f, 0, sizeof(f));
     memcpy(f.id, "QEMU QTE FB", 11);
     f.smem_start = 0;
-    f.smem_len = QTE_FB_MEM_SIZE;
+    f.smem_len = qte_fb_mem;
     f.type = 0;            /* FB_TYPE_PACKED_PIXELS */
     f.type_aux = 0;
     f.visual = 2;          /* FB_VISUAL_TRUECOLOR */
     f.xpanstep = 0;
     f.ypanstep = 0;
     f.ywrapstep = 0;
-    f.line_length = QTE_FB_LINE_LEN;
+    f.line_length = qte_fb_line;
     f.mmio_start = 0;
     f.mmio_len = 0;
     f.accel = 0;
     memcpy(buf, &f, sizeof(f));
+}
+
+/* Resize the emulated framebuffer, driven by the host Qt GUI window
+ * (resizable since the window stopped being fixed-size).  The active
+ * geometry, the ioctl answers and the MaxWindowRect notifications
+ * follow; the backing file only ever grows, because the guest holds an
+ * mmap of the geometry it opened at and shrinking the file under it
+ * would SIGBUS the guest.  Called from the GUI thread. */
+void qte_dummy_fb_resize(int width, int height)
+{
+    if (width < 64 || height < 48 || width > 4096 || height > 4096) {
+        return;
+    }
+    qte_lock();
+    if (width == qte_fb_w && height == qte_fb_h) {
+        qte_unlock();
+        return;
+    }
+    qte_fb_w = width;
+    qte_fb_h = height;
+    qte_fb_line = width * QTE_FB_BPP / 8;
+    qte_fb_mem = qte_fb_line * height;
+    unsigned seq = ++qte_fb_resize_seq;
+    qte_unlock();
+
+    /* Grow the backing file to cover the new geometry. */
+    if (qte_fb_backing) {
+        struct stat fst;
+
+        if (stat(qte_fb_backing, &fst) == 0 && fst.st_size < qte_fb_mem) {
+            int fd = open(qte_fb_backing, O_RDWR);
+
+            if (fd >= 0) {
+                if (ftruncate(fd, qte_fb_mem) < 0) {
+                    /* The guest keeps its old mapping; the active
+                     * geometry may outrun the file until the next
+                     * growth succeeds. */
+                    fprintf(stderr, "qemu: QTE dummy: fb grow failed: %s\n",
+                            strerror(errno));
+                }
+                close(fd);
+            }
+        }
+    }
+    fprintf(stderr,
+            "qemu: QTE dummy: framebuffer resized to %dx%d (stride %d, "
+            "notify seq %u)\n", width, height, qte_fb_line, seq);
+}
+
+/* Current geometry for the GUI (display + input mapping). */
+bool qte_dummy_fb_geometry(int *width, int *height, int *line_len)
+{
+    qte_lock();
+    if (width) {
+        *width = qte_fb_w;
+    }
+    if (height) {
+        *height = qte_fb_h;
+    }
+    if (line_len) {
+        *line_len = qte_fb_line;
+    }
+    qte_unlock();
+    return true;
 }
 
 size_t qte_dummy_fb_ioctl_bufsize(unsigned long cmd)
