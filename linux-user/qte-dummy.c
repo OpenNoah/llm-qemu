@@ -44,6 +44,7 @@
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -321,8 +322,14 @@ static pthread_once_t qte_lock_once = PTHREAD_ONCE_INIT;
 static bool qte_active;            /* a dummy connection was taken over */
 static int qte_next_obj_id = QTE_FIRST_OBJECT_ID;
 
-/* Framebuffer emulation backing file (host path), created on demand. */
+/* Framebuffer emulation backing file (host path), created on demand.
+ * In QTE_QWS_MODE=off the backing is shared between all processes
+ * (the real server and its clients see one /dev/fb0, like the device's
+ * single framebuffer); the process holding qte_fb_lock_fd under flock
+ * is the display owner: it (re)initializes the screen and shows the
+ * host GUI. */
 static char *qte_fb_backing;
+static int qte_fb_lock_fd = -1;
 
 /* The "pretend it exists" marker file for the QWS socket path, and
  * its persistent read-write mapping of the region-manager segment
@@ -359,6 +366,20 @@ static inline void qte_unlock(void)
     qemu_mutex_unlock(&qte_mutex);
 }
 
+/* QTE_QWS_MODE=off: the qpe-server variant.  Emulate only the
+ * framebuffer (and show the host GUI); no QWS server takeover, no
+ * marker file, no region manager, no input socket.  The guest runs
+ * its real Qt/Embedded server (qpe -qws) instead, which is also the
+ * process that initializes the shared pixmap/glyph cache block -
+ * without it, client cache code walks zeroed free lists and hangs
+ * (the history-dialog spin). */
+static bool qte_qws_mode_off(void)
+{
+    const char *m = getenv("QTE_QWS_MODE");
+
+    return m != NULL && strcmp(m, "off") == 0;
+}
+
 static bool qte_dummy_enabled(void)
 {
     static int state = -1; /* benign race: idempotent computation */
@@ -384,7 +405,7 @@ static bool qte_debug(void)
 
 bool qte_dummy_active(void)
 {
-    return qte_active;
+    return qte_active || qte_qws_mode_off();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1253,8 +1274,51 @@ struct qte_input_evt {
 static struct qte_input_evt qte_input_q[QTE_INPUT_QUEUE];
 static unsigned qte_input_head, qte_input_tail;
 
+/* QTE_QWS_MODE=off: the host GUI's mouse events have no dummy server
+ * thread to consume them, so route them into the emulated /dev/jz_ts
+ * device instead: the guest's TPanel mouse handler reads struct
+ * ts_event (jz_ts.h: {u16 status, x, y, pressure, pad}; status
+ * 0=PENUP 1=PENDOWN) from that FIFO.  The device node is opened
+ * write-only and non-blocking; while the guest server has not opened
+ * its read end yet the events are dropped (ENXIO), which is fine
+ * because there is no server to talk to anyway. */
+static int qte_jz_ts_fd = -1;
+
+static void qte_jz_ts_mouse(int x, int y, uint16_t state)
+{
+    struct {
+        uint16_t status;
+        uint16_t x;
+        uint16_t y;
+        uint16_t pressure;
+        uint16_t pad;
+    } ev;
+    bool down = (state & 0x0007) != 0; /* Qt2 Left/Right/MidButton */
+
+    if (qte_jz_ts_fd < 0) {
+        const char *resolved = path_create("/dev/jz_ts");
+
+        qte_jz_ts_fd = open(resolved, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (qte_jz_ts_fd < 0) {
+            return; /* no reader yet: drop the event */
+        }
+    }
+    ev.status = down ? 1 : 0;
+    ev.x = (uint16_t)x;
+    ev.y = (uint16_t)y;
+    ev.pressure = down ? 1000 : 0;
+    ev.pad = 0;
+    if (write(qte_jz_ts_fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) {
+        close(qte_jz_ts_fd);
+        qte_jz_ts_fd = -1;
+    }
+}
+
 static void qte_input_push(const struct qte_input_evt *e)
 {
+    if (e->kind == QTE_INPUT_MOUSE && qte_qws_mode_off()) {
+        qte_jz_ts_mouse(e->a, e->b, e->state);
+    }
     qte_lock();
     unsigned next = (qte_input_head + 1) % QTE_INPUT_QUEUE;
 
@@ -1647,6 +1711,10 @@ int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
                                size_t pathlen)
 {
     struct qte_conn *c;
+
+    if (qte_qws_mode_off()) {
+        return 0; /* the guest's real server owns the socket */
+    }
     QemuThread thread;
     int sv[2];
 
@@ -1805,7 +1873,17 @@ static void qte_dummy_cleanup(void)
                 qte_dump_backing(dump);
             }
         }
-        unlink(qte_fb_backing);
+        if (qte_fb_lock_fd < 0 || !qte_qws_mode_off()) {
+            /* Private (dummy-mode) backings are always removed; a
+             * shared backing only by its display owner, so live
+             * attachers keep their mapping and the next run starts
+             * from a clean file. */
+            unlink(qte_fb_backing);
+        }
+    }
+    if (qte_fb_lock_fd >= 0) {
+        close(qte_fb_lock_fd);
+        qte_fb_lock_fd = -1;
     }
     if (qte_marker_path && qte_marker_created) {
         /* Only unlink what this process created; a marker left by
@@ -1922,6 +2000,22 @@ const char *qte_stat_resolve(const char *pathname)
     }
     if (!qte_is_qte_pipe(pathname, strlen(pathname))) {
         return path(pathname); /* sound pipes are never ftok()'d */
+    }
+    if (qte_qws_mode_off()) {
+        /* qpe (-qws) creates the socket file itself via bind() (the
+         * redirected do_bind puts it under the emulated root); a
+         * marker here would make its bind() fail with EEXIST.  The
+         * file only appears once the server has bound it, and
+         * path()'s miss-cache would pin the pre-bind state for the
+         * life of the process — probe freshly instead: the real
+         * socket file when it is there, plain ENOENT otherwise. */
+        const char *resolved = path_create(pathname);
+        struct stat st;
+
+        if (lstat(resolved, &st) == 0) {
+            return resolved;
+        }
+        return path(pathname);
     }
 
     qte_lock();
@@ -2064,6 +2158,110 @@ static bool qte_fb_backing_ensure(void)
         return true;
     }
 
+    if (qte_qws_mode_off()) {
+        /* Shared-screen variant: every process that opens
+         * /dev/fb<digits> (the real qpe -qws server and its clients)
+         * maps one backing file, like the device's single framebuffer
+         * hardware.  Ownership — which process shows the host GUI and
+         * (re)initializes the screen — is arbitrated by an flock on a
+         * dedicated lock file: the owner holds it until it exits, and
+         * a dead owner releases it, so the next attacher takes over
+         * and clears the previous run's pixels. */
+        char *path = g_strdup_printf("%s/qemu-qte-fb0.img",
+                                     g_get_tmp_dir());
+        char *lock = g_strdup_printf("%s/qemu-qte-fb0.lock",
+                                     g_get_tmp_dir());
+        off_t need = (off_t)qte_fb_mem + 256 * qte_fb_line;
+        int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        int own = -1;
+        bool owner = false;
+
+        if (fd < 0) {
+            g_free(path);
+            g_free(lock);
+            return false;
+        }
+        {
+            struct stat st;
+
+            if (fstat(fd, &st) != 0 || st.st_size < need) {
+                /* Grow only: shrinking could SIGBUS a live mapping. */
+                if (ftruncate(fd, need) < 0) {
+                    int e = errno;
+
+                    close(fd);
+                    g_free(path);
+                    g_free(lock);
+                    errno = e;
+                    return false;
+                }
+            }
+        }
+        close(fd);
+
+        own = open(lock, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+
+        if (own >= 0 && flock(own, LOCK_EX | LOCK_NB) == 0) {
+            owner = true;
+            qte_fb_lock_fd = own; /* held for the process lifetime */
+        } else if (own >= 0) {
+            close(own);
+        }
+
+        if (owner) {
+            /* Unpainted bytes must read alpha=1; clear whatever a
+             * previous (dead) owner left behind. */
+            qte_fb_alpha_fill(path, 0, need);
+            /* QTE_FB_PATTERN=1: pre-fill with opaque magenta so dumps
+             * can distinguish "painted black" from "never painted". */
+            if (g_getenv("QTE_FB_PATTERN")) {
+                uint32_t pat = 0xFFFF00FF;
+                uint8_t buf[4096];
+                int pfd = open(path, O_RDWR | O_CLOEXEC);
+
+                for (unsigned i = 0; i < sizeof(buf); i += 4) {
+                    QTE_PUT32(buf + i, pat);
+                }
+                if (pfd >= 0) {
+                    ssize_t left = need;
+                    off_t pos = 0;
+
+                    while (left > 0) {
+                        ssize_t n = left < (ssize_t)sizeof(buf)
+                                   ? left : (ssize_t)sizeof(buf);
+
+                        if (pwrite(pfd, buf, n, pos) != n) {
+                            break;
+                        }
+                        pos += n;
+                        left -= n;
+                    }
+                    close(pfd);
+                }
+            }
+        }
+
+        qte_lock();
+        if (!qte_atexit_done) {
+            qte_atexit_done = true;
+            atexit(qte_dummy_preexit);
+        }
+        qte_fb_backing = path; /* ownership transferred */
+        g_free(lock);
+        qte_unlock();
+
+        if (owner) {
+            /* QEMU_QTE_GUI=1: show the emulated screen in a Qt window
+             * (qte-gui.cpp; a no-op unless the build linked Qt). */
+            const char *gui = g_getenv("QEMU_QTE_GUI");
+
+            if (gui && gui[0] && strcmp(gui, "0") != 0) {
+                qte_gui_start(qte_fb_backing, qte_fb_w, qte_fb_h);
+            }
+        }
+        return true;
+    }
+
     char *tmpl = g_strdup_printf("%s/qemu-qte-fb-XXXXXX",
                                  g_get_tmp_dir());
     int fd = mkstemp(tmpl);
@@ -2133,7 +2331,10 @@ static bool qte_fb_backing_ensure(void)
 
 int qte_dummy_fb_open(int flags, mode_t mode)
 {
-    if (!qte_active || !qte_dummy_enabled()) {
+    /* qte_dummy_active() covers both variants: the in-process dummy
+     * server (qte_active) and QTE_QWS_MODE=off, where the guest's
+     * real server (qpe -qws) opens /dev/fb0 for its display. */
+    if (!qte_dummy_active() || !qte_dummy_enabled()) {
         return -1;
     }
     if (!qte_fb_backing_ensure()) {
@@ -2158,7 +2359,7 @@ bool qte_dummy_fb_is(int fd)
 {
     struct stat fst, bst;
 
-    if (!qte_active || !qte_dummy_enabled() || !qte_fb_backing) {
+    if (!qte_dummy_active() || !qte_dummy_enabled() || !qte_fb_backing) {
         return false;
     }
     if (fstat(fd, &fst) < 0) {
