@@ -2593,7 +2593,8 @@ int qte_dsp_open(int flags, mode_t mode)
         return -1;
     }
     if (qte_debug()) {
-        fprintf(stderr, "qemu: QTE: /dev/dsp emulated as a silent sink\n");
+        fprintf(stderr, "qemu: QTE: /dev/dsp emulated as a silent sink (fd %d, flags 0x%x)\n",
+                fd, flags);
     }
     return fd;
 }
@@ -2669,6 +2670,10 @@ bool qte_dsp_ioctl(unsigned long cmd, void *buf)
 {
     int *i = buf;
 
+    if (qte_debug()) {
+        fprintf(stderr, "qemu: QTE: dsp ioctl 0x%08lx%s\n", cmd,
+                qte_dsp_ioctl_bufsize(cmd) ? " (buf)" : "");
+    }
     switch (cmd) {
     /* fire-and-forget controls and format/rate negotiation: the
      * sink accepts anything, echoing the request back where the
@@ -2731,6 +2736,10 @@ bool qte_dsp_ioctl(unsigned long cmd, void *buf)
         }
         return true;
     default:
+        if (qte_debug()) {
+            fprintf(stderr, "qemu: QTE: dsp ioctl 0x%08lx NOT handled\n",
+                    cmd);
+        }
         return false;
     }
 }
