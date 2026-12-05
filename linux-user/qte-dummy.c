@@ -1,0 +1,1643 @@
+/* Qt/Embedded (Qt2) dummy QWS server and framebuffer emulation.
+ *
+ * See qte-dummy.h for the overview.  The protocol knowledge encoded
+ * here comes from the Qt/Embedded 2.3.10 sources:
+ *
+ *   src/kernel/qwssocket_qws.cpp    QWSSocket/QWSServerSocket
+ *   src/kernel/qwscommand_qws.h     command wire format, command types
+ *   src/kernel/qwsevent_qws.h       event types and simpleData layouts
+ *   src/kernel/qapplication_qws.cpp QWSDisplayData client handshake
+ *                                   (ftok -> connect -> identify ->
+ *                                    waitForConnection -> QLock ->
+ *                                    shmget/shmat -> qt_get_screen)
+ *   src/kernel/qwindowsystem_qws.cpp QWSServer::newConnection()
+ *                                   (connected event, max-window-rect
+ *                                    event, 20 pre-provisioned object
+ *                                    ids), invoke* command handlers
+ *   src/kernel/qlock_qws.cpp        QLock: semget + SETVAL(200)
+ *   src/kernel/qgfxlinuxfb_qws.cpp  client-side /dev/fb0 usage
+ *
+ * Wire format of both commands and events (qws_write_command()):
+ *
+ *   [type:int32][rawLen:int32][simpleData][rawData:rawLen]
+ *
+ * with native-endian 32-bit integers (little-endian for mipsel).  The
+ * simpleData length is not on the wire; it is implied by the type, so
+ * a table (qte_cmd_simple_len[]) keeps the stream in sync.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/path.h"
+#include "qemu/thread.h"
+#include "qemu/error-report.h"
+#include "qte-dummy.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ipc.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+/* ------------------------------------------------------------------ */
+/* Constants                                                           */
+/* ------------------------------------------------------------------ */
+
+/* The dummy display: 320x240 at 32 bpp ARGB (0xAARRGGBB), matching
+ * the real device's framebuffer format.  Qt2's 16 bpp drawing paths
+ * are unusable: usePen()/useBrush() store the raw QRgb and the depth-16
+ * writers truncate it ((ushort*)l)[x] = pixel & 0xffff, i.e. (G<<8)|B
+ * instead of rgb565 — only pixmap blits (clut path) convert properly.
+ * At 32 bpp the writers store the QRgb directly: ((QRgb*)l)[x] = pixel. */
+#define QTE_FB_WIDTH      320
+#define QTE_FB_HEIGHT     240
+#define QTE_FB_BPP        32
+#define QTE_FB_LINE_LEN   (QTE_FB_WIDTH * QTE_FB_BPP / 8)
+#define QTE_FB_MEM_SIZE   (QTE_FB_LINE_LEN * QTE_FB_HEIGHT)
+
+/* QWSDisplayData::init(): the client attaches to the server's shared
+ * segment; the real server creates it with qwsSharedRamSize bytes. */
+#define QTE_SHARED_RAM_SIZE (32 * 1024)
+
+/* QLock::MAX_LOCKS — the display-lock semaphore is initialized to
+ * this value by the real server (semctl SETVAL). */
+#define QTE_MAX_LOCKS 200
+
+/* QWSRegionManager shared segment (qwsregionmanager_qws.cpp):
+ *   | QWSRegionHeader {maxRegions, maxRects} |
+ *   | QWSRegionIndex {id, revision, numRects, data} * QT_MAX_REGIONS |
+ *   | QRect * maxRects |
+ * The server registers windows here (rgnMan->add + commit); clients
+ * attach read-only and enumerate via find().  Without registered
+ * windows a client drops every expose event and never paints. */
+#define QTE_MAX_REGIONS        600
+#define QTE_RECTS_PER_REGION   6
+#define QTE_REGION_HDR_SIZE    8
+#define QTE_REGION_INDEX_SIZE  (QTE_MAX_REGIONS * 16)
+#define QTE_REGION_RECTS_SIZE  (QTE_MAX_REGIONS * QTE_RECTS_PER_REGION * 16)
+#define QTE_REGION_SIZE        (QTE_REGION_HDR_SIZE + QTE_REGION_INDEX_SIZE + \
+                                QTE_REGION_RECTS_SIZE)
+
+/* ftok() key derivation, glibc 2.3.6 mips (verified against the
+ * disassembly of libc's ftok and the keys the guest requests):
+ *   key = (st_ino & 0xffff) | ((st_dev & 0xff) << 16) | (proj << 24)
+ * The three objects the absent server would have keyed off the socket
+ * path: 'm' = QWSDisplayData shared ram, 'r' = region manager,
+ * 'd' = QLock display semaphore. */
+#define QTE_PROJ_SHM   'm'
+#define QTE_PROJ_REGION 'r'
+#define QTE_PROJ_SEM   'd'
+
+static key_t qte_ftok_key(uint64_t ino, uint64_t dev, int proj)
+{
+    return (key_t)((ino & 0xffff) | ((dev & 0xff) << 16) |
+                   ((uint32_t)(proj & 0xff) << 24));
+}
+
+/* QWSServer::newConnection() pre-provides 20 object ids per client
+ * (invokeCreate() x 20) so clients can create windows without a
+ * round trip; get_object_id() starts counting at 1000. */
+#define QTE_PREPROVISION_OBJECTS 20
+#define QTE_FIRST_OBJECT_ID      1000
+
+/* Sanity cap for a single protocol frame's raw payload. */
+#define QTE_MAX_FRAME_RAW (1024 * 1024)
+
+/* Framebuffer ioctls (linux/fb.h). */
+#define QTE_FBIOGET_VSCREENINFO 0x4600
+#define QTE_FBIOGET_FSCREENINFO 0x4602
+
+/* QWSEvent types (qwsevent_qws.h). */
+#define QTE_EV_CONNECTED      1
+#define QTE_EV_MOUSE          2
+#define QTE_EV_FOCUS          3
+#define QTE_EV_KEY            4
+#define QTE_EV_REGION_MODIFIED 5
+#define QTE_EV_CREATION       6
+#define QTE_EV_PROPERTY_REPLY 8
+#define QTE_EV_MAX_WINDOW_RECT 12
+#define QTE_EV_QCOP_MESSAGE   13
+
+/* QWSCommand types (qwscommand_qws.h). */
+#define QTE_CMD_CREATE            1
+#define QTE_CMD_REGION            3
+#define QTE_CMD_GET_PROPERTY      9
+#define QTE_CMD_REQUEST_FOCUS     12
+#define QTE_CMD_PLAY_SOUND        17
+#define QTE_CMD_QCOP_REGISTER     18
+#define QTE_CMD_QCOP_SEND         19
+#define QTE_CMD_IDENTIFY          21
+
+/* QWS protocol endianness: native to the target.  The builds of
+ * interest (mipsel) are little-endian. */
+#if TARGET_BIG_ENDIAN
+#define QTE_PUT32(p, v)                                          \
+    do {                                                         \
+        uint32_t _v = (v);                                       \
+        (p)[0] = _v >> 24;                                       \
+        (p)[1] = (_v >> 16) & 0xff;                              \
+        (p)[2] = (_v >> 8) & 0xff;                               \
+        (p)[3] = _v & 0xff;                                      \
+    } while (0)
+#define QTE_GET32(p)                                             \
+    ((uint32_t)(p)[0] << 24 | ((uint32_t)(p)[1] << 16) |         \
+     ((uint32_t)(p)[2] << 8) | (uint32_t)(p)[3])
+#else
+#define QTE_PUT32(p, v)                                          \
+    do {                                                         \
+        uint32_t _v = (v);                                       \
+        (p)[0] = _v & 0xff;                                      \
+        (p)[1] = (_v >> 8) & 0xff;                               \
+        (p)[2] = (_v >> 16) & 0xff;                              \
+        (p)[3] = _v >> 24;                                       \
+    } while (0)
+#define QTE_GET32(p)                                             \
+    ((uint32_t)(p)[0] | ((uint32_t)(p)[1] << 8) |                \
+     ((uint32_t)(p)[2] << 16) | ((uint32_t)(p)[3] << 24))
+#endif
+
+/* 16-bit variant for the ushort fields of QWSKeyEvent::SimpleData. */
+#if TARGET_BIG_ENDIAN
+#define QTE_PUT16(p, v)                                          \
+    do {                                                         \
+        uint16_t _v = (v);                                       \
+        (p)[0] = _v >> 8;                                        \
+        (p)[1] = _v & 0xff;                                      \
+    } while (0)
+#else
+#define QTE_PUT16(p, v)                                          \
+    do {                                                         \
+        uint16_t _v = (v);                                       \
+        (p)[0] = _v & 0xff;                                      \
+        (p)[1] = _v >> 8;                                        \
+    } while (0)
+#endif
+
+/* simpleData length per command type (qwscommand_qws.h SimpleData
+ * structs; 0 for types that carry none).  Types the client never sends
+ * (Destroy, RepaintRegion) are listed as 0. */
+static const int qte_cmd_simple_len[] = {
+    [QTE_CMD_CREATE]        = 0,   /* 1  Create            */
+    [3]                     = 8,   /* 3  Region            */
+    [4]                     = 12,  /* 4  RegionMove        */
+    [5]                     = 4,   /* 5  RegionDestroy     */
+    [6]                     = 12,  /* 6  SetProperty       */
+    [7]                     = 8,   /* 7  AddProperty       */
+    [8]                     = 8,   /* 8  RemoveProperty    */
+    [QTE_CMD_GET_PROPERTY]  = 8,   /* 9  GetProperty       */
+    [10]                    = 20,  /* 10 SetSelectionOwner */
+    [11]                    = 12,  /* 11 ConvertSelection  */
+    [QTE_CMD_REQUEST_FOCUS] = 8,   /* 12 RequestFocus      */
+    [13]                    = 12,  /* 13 ChangeAltitude    */
+    [14]                    = 20,  /* 14 DefineCursor      */
+    [15]                    = 8,   /* 15 SelectCursor      */
+    [16]                    = 8,   /* 16 GrabMouse         */
+    [QTE_CMD_PLAY_SOUND]    = 4,   /* 17 PlaySound         */
+    /* QCopRegisterChannel: SimpleData is { bool unused; } — a
+     * single _Bool member, so sizeof == 1 (align 1), NOT 4.  Getting
+     * this wrong misaligns the whole stream. */
+    [QTE_CMD_QCOP_REGISTER] = 1,   /* 18 QCopRegisterChannel */
+    [QTE_CMD_QCOP_SEND]     = 12,  /* 19 QCopSend          */
+    [20]                    = 12,  /* 20 RegionName        */
+    [QTE_CMD_IDENTIFY]      = 4,   /* 21 Identify          */
+    [22]                    = 8,   /* 22 GrabKeyboard      */
+    [24]                    = 4,   /* 24 SetIMFont         */
+    [25]                    = 4,   /* 25 ResetIM           */
+    [26]                    = 32,  /* 26 SetIMInfo         */
+    [27]                    = 12,  /* 27 IMMouse           */
+    [28]                    = 8,   /* 28 MoveCursor        */
+};
+
+/* ------------------------------------------------------------------ */
+/* Guest-layout framebuffer structs (32-bit target)                    */
+/*                                                                     */
+/* Mirror of the guest's linux/fb.h with 'unsigned long' narrowed to   */
+/* uint32_t so the layout does not depend on the host.  Values are     */
+/* stored in target byte order by the fill functions below; this is    */
+/* exact for the little-endian targets we build (mipsel).              */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t offset;
+    uint32_t length;
+    uint32_t msb_right;
+} qte_fb_bitfield;
+
+typedef struct {
+    uint32_t xres, yres;
+    uint32_t xres_virtual, yres_virtual;
+    uint32_t xoffset, yoffset;
+    uint32_t bits_per_pixel, grayscale;
+    qte_fb_bitfield red, green, blue, transp;
+    uint32_t nonstd;
+    uint32_t activate;
+    uint32_t height, width;
+    uint32_t accel_flags;
+    uint32_t pixclock;
+    uint32_t left_margin, right_margin;
+    uint32_t upper_margin, lower_margin;
+    uint32_t hsync_len, vsync_len;
+    uint32_t sync, vmode, rotate;
+    uint32_t reserved[5];
+} qte_fb_var_screeninfo;
+
+typedef struct {
+    uint8_t id[16];
+    uint32_t smem_start;
+    uint32_t smem_len;
+    uint32_t type, type_aux, visual;
+    uint16_t xpanstep, ypanstep, ywrapstep;
+    uint16_t _pad;
+    uint32_t line_length;
+    uint32_t mmio_start;
+    uint32_t mmio_len;
+    uint32_t accel;
+    uint16_t reserved[3];
+    uint16_t _pad2;
+} qte_fb_fix_screeninfo;
+
+/* ------------------------------------------------------------------ */
+/* State                                                               */
+/* ------------------------------------------------------------------ */
+
+static QemuMutex qte_mutex;
+static pthread_once_t qte_lock_once = PTHREAD_ONCE_INIT;
+
+static bool qte_active;            /* a dummy connection was taken over */
+static int qte_next_obj_id = QTE_FIRST_OBJECT_ID;
+
+/* Framebuffer emulation backing file (host path), created on demand. */
+static char *qte_fb_backing;
+
+/* The "pretend it exists" marker file for the QWS socket path, and
+ * its persistent read-write mapping of the region-manager segment
+ * (created with a valid header so clients can enumerate windows). */
+static char *qte_marker_path;   /* resolved (prefixed) marker path */
+static char *qte_marker_guest;  /* the guest path it was made for */
+static bool qte_marker_created;
+static void *qte_region_data;
+
+/* SysV objects created on demand, cleaned up by qte_dummy_preexit(). */
+#define QTE_MAX_SYSV_TRACKED 16
+struct qte_sysv_tracked {
+    key_t key;
+    int id;
+    bool sem;
+};
+static struct qte_sysv_tracked qte_sysv[QTE_MAX_SYSV_TRACKED];
+static int qte_sysv_count;
+static bool qte_atexit_done;
+
+static void qte_dummy_lock_init(void)
+{
+    qemu_mutex_init(&qte_mutex);
+}
+
+static inline void qte_lock(void)
+{
+    pthread_once(&qte_lock_once, qte_dummy_lock_init);
+    qemu_mutex_lock(&qte_mutex);
+}
+
+static inline void qte_unlock(void)
+{
+    qemu_mutex_unlock(&qte_mutex);
+}
+
+static bool qte_dummy_enabled(void)
+{
+    static int state = -1; /* benign race: idempotent computation */
+
+    if (state < 0) {
+        const char *env = getenv("QEMU_QTE_DUMMY_SERVER");
+        state = !(env && env[0] == '0' && env[1] == '\0');
+    }
+    return state;
+}
+
+/* QTE_DUMMY_DEBUG=1: trace protocol traffic on stderr. */
+static bool qte_debug(void)
+{
+    static int state = -1;
+
+    if (state < 0) {
+        const char *env = getenv("QTE_DUMMY_DEBUG");
+        state = (env && env[0] == '1');
+    }
+    return state;
+}
+
+bool qte_dummy_active(void)
+{
+    return qte_active;
+}
+
+/* ------------------------------------------------------------------ */
+/* Path patterns                                                       */
+/* ------------------------------------------------------------------ */
+
+static bool qte_all_digits(const char *p, const char *end)
+{
+    if (p >= end) {
+        return false; /* need at least one digit */
+    }
+    while (p < end) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        p++;
+    }
+    return true;
+}
+
+static bool qte_is_qte_pipe(const char *path, size_t pathlen)
+{
+    /* /tmp/qtembedded-<id>/QtEmbedded-<id>  (QTE_PIPE): digits on
+     * both sides of the middle component. */
+    static const char prefix[] = "/tmp/qtembedded-";
+    static const char middle[] = "/QtEmbedded-";
+    size_t plen = sizeof(prefix) - 1, mlen = sizeof(middle) - 1;
+
+    if (pathlen < plen + 1 + mlen + 1 ||
+        strncmp(path, prefix, plen) != 0) {
+        return false;
+    }
+    const char *end = path + pathlen;
+    const char *p = path + plen;
+    const char *digits_end = end - mlen - 1; /* leave room for middle
+                                              * and the last digit */
+    if (!qte_all_digits(p, digits_end) ||
+        strncmp(p + (digits_end - p), middle, mlen) != 0) {
+        return false;
+    }
+    return qte_all_digits(p + (digits_end - p) + mlen, end);
+}
+
+static bool qte_is_sound_pipe(const char *path, size_t pathlen)
+{
+    /* /tmp/.qt_soundserver-<id>  (SOUND_PIPE) */
+    static const char prefix[] = "/tmp/.qt_soundserver-";
+    size_t plen = sizeof(prefix) - 1;
+
+    return pathlen > plen && strncmp(path, prefix, plen) == 0 &&
+           qte_all_digits(path + plen, path + pathlen);
+}
+
+bool qte_socket_path(const char *path, size_t maxlen)
+{
+    if (!path || path[0] != '/') {
+        return false;
+    }
+    /* Bound the scan to what the caller can safely read. */
+    size_t len = strnlen(path, maxlen);
+    return qte_is_qte_pipe(path, len) || qte_is_sound_pipe(path, len);
+}
+
+bool qte_fb_path(const char *path)
+{
+    static const char prefix[] = "/dev/fb";
+
+    if (!path || strncmp(path, prefix, sizeof(prefix) - 1) != 0) {
+        return false;
+    }
+    const char *p = path + sizeof(prefix) - 1;
+    return qte_all_digits(p, p + strlen(p));
+}
+
+/* ------------------------------------------------------------------ */
+/* QWS wire protocol helpers                                           */
+/* ------------------------------------------------------------------ */
+
+struct qte_conn {
+    int fd;
+    bool qws;    /* false: sound-server pipe (accept and discard) */
+    int cid;
+    /* Top-level window id the client last showed a region for
+     * (QWSRegionCommand's window field); input events are addressed
+     * with it so the client's QWidget::find() resolves them. */
+    int winid;
+};
+
+/* Write @n bytes, surviving partial writes and EINTR. */
+static bool qte_write_all(int fd, const void *buf, size_t n)
+{
+    const uint8_t *p = buf;
+
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (w == 0) {
+            return false;
+        }
+        p += w;
+        n -= w;
+    }
+    return true;
+}
+
+/* Read exactly @n bytes; false on EOF or error. */
+static bool qte_read_exact(int fd, void *buf, size_t n)
+{
+    uint8_t *p = buf;
+
+    while (n > 0) {
+        ssize_t r = read(fd, p, n);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (r == 0) {
+            return false;
+        }
+        p += r;
+        n -= r;
+    }
+    return true;
+}
+
+static bool qte_read_u32(int fd, uint32_t *v)
+{
+    uint8_t buf[4];
+
+    if (!qte_read_exact(fd, buf, 4)) {
+        return false;
+    }
+    *v = QTE_GET32(buf);
+    return true;
+}
+
+/* qws_write_command(): [type][rawLen][simpleData][rawData]. */
+static bool qte_send_frame(int fd, uint32_t type, const void *simple,
+                           int simple_len, const void *raw, int raw_len)
+{
+    uint8_t hdr[8];
+
+    if (qte_debug()) {
+        fprintf(stderr, "qemu: QTE dummy >> evt %u (simple %d, raw %d)\n",
+                type, simple_len, raw_len < 0 ? 0 : raw_len);
+    }
+    QTE_PUT32(hdr, type);
+    QTE_PUT32(hdr + 4, raw_len < 0 ? 0 : raw_len);
+    if (!qte_write_all(fd, hdr, sizeof(hdr))) {
+        return false;
+    }
+    if (simple_len > 0 &&
+        !qte_write_all(fd, simple, simple_len)) {
+        return false;
+    }
+    if (raw_len > 0 && !qte_write_all(fd, raw, raw_len)) {
+        return false;
+    }
+    return true;
+}
+
+static int qte_next_object_id(void)
+{
+    qte_lock();
+    int id = qte_next_obj_id++;
+    qte_unlock();
+    return id;
+}
+
+/* QWSClient::sendConnectedEvent(): simpleData {window, len, clientId},
+ * rawData = NUL-terminated display spec. */
+static void qte_send_connected(struct qte_conn *c)
+{
+    static const char default_spec[] = "LinuxFb:0";
+    const char *env = getenv("QEMU_QTE_DUMMY_DISPLAY");
+    const char *spec = (env && env[0]) ? env : default_spec;
+    int len = strlen(spec) + 1;
+    uint8_t simple[12];
+
+    QTE_PUT32(simple, 0);        /* window: unused */
+    QTE_PUT32(simple + 4, len);  /* len of display spec */
+    QTE_PUT32(simple + 8, c->cid);
+    qte_send_frame(c->fd, QTE_EV_CONNECTED, simple, sizeof(simple),
+                   spec, len);
+}
+
+/* QWSClient::sendMaxWindowRectEvent(): simpleData {window, QRect}.
+ * QRect on the wire is four ints (x1, y1, x2, y2); Qt2 rectangles use
+ * exclusive right/bottom, so the full 320x240 screen is {0,0,320,240}.
+ */
+static void qte_send_max_window_rect(struct qte_conn *c)
+{
+    uint8_t simple[20];
+
+    QTE_PUT32(simple, 0);                  /* window: unused */
+    QTE_PUT32(simple + 4, 0);              /* x1 */
+    QTE_PUT32(simple + 8, 0);              /* y1 */
+    QTE_PUT32(simple + 12, QTE_FB_WIDTH);  /* x2 */
+    QTE_PUT32(simple + 16, QTE_FB_HEIGHT); /* y2 */
+    qte_send_frame(c->fd, QTE_EV_MAX_WINDOW_RECT, simple,
+                   sizeof(simple), NULL, 0);
+}
+
+/* QWSServer::invokeCreate(): QWSCreationEvent {objectid}. */
+static void qte_send_creation(struct qte_conn *c, int objectid)
+{
+    uint8_t simple[4];
+
+    QTE_PUT32(simple, objectid);
+    qte_send_frame(c->fd, QTE_EV_CREATION, simple, sizeof(simple),
+                   NULL, 0);
+}
+
+/* QWSRegionModifiedEvent {window, nrectangles, is_ack:1} plus the
+ * rectangles.  The real server answers region-affecting commands with
+ * one of these per modified window: the ack bit releases the client's
+ * waitForRegionAck(), and — crucially — non-zero nrectangles drive
+ * QETWidget::translateRegionModifiedEvent() -> repaintHierarchy(),
+ * i.e. they are what makes the client paint. */
+static void qte_send_region_modify(struct qte_conn *c, int window,
+                                   const uint8_t *rects, int nrects,
+                                   bool ack)
+{
+    uint8_t simple[12];
+
+    QTE_PUT32(simple, window);
+    QTE_PUT32(simple + 4, nrects);
+    QTE_PUT32(simple + 8, ack ? 1 : 0); /* is_ack bit 0 */
+    qte_send_frame(c->fd, QTE_EV_REGION_MODIFIED, simple, sizeof(simple),
+                   nrects > 0 ? rects : NULL, nrects > 0 ? nrects * 16 : 0);
+}
+
+static void qte_send_region_ack(struct qte_conn *c, int window)
+{
+    qte_send_region_modify(c, window, NULL, 0, true);
+}
+
+/* Rects stored so far in the region segment's rect area (QRect units;
+ * the area holds QTE_MAX_REGIONS * QTE_RECTS_PER_REGION of them). */
+static int qte_region_rects_used;
+
+/* Register (or update) a window in the shared region manager so the
+ * client's QWSRegionManager::find() succeeds and its alloc_region is
+ * non-empty — without a real region the client never repaints.
+ * Mirrors the server-side QWSRegionManager::add() + set() + commit():
+ * free-slot search then append, the window's rectangles stored in the
+ * rect area (index .data = QRect offset), revision bumped like the
+ * server's set().  The segment is mapped read-write, so the in-place
+ * update is the commit. */
+static void qte_region_register(int id, const uint8_t *rects, int nrects)
+{
+    uint8_t *data = qte_region_data;
+    uint8_t *rectbase;
+    int max_regions, i, slot = -1, revision = 0, rect_off = 0;
+
+    if (!data) {
+        return;
+    }
+    rectbase = data + QTE_REGION_HDR_SIZE + QTE_REGION_INDEX_SIZE;
+
+    max_regions = (int)QTE_GET32(data); /* hdr->maxRegions */
+    for (i = 0; i < max_regions; i++) {
+        int wid = (int)QTE_GET32(data + QTE_REGION_HDR_SIZE + i * 16);
+
+        if (wid == id) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && wid == -1) {
+            slot = i;
+        }
+    }
+    if (slot < 0) {
+        if (max_regions >= QTE_MAX_REGIONS) {
+            return; /* region manager full */
+        }
+        slot = max_regions;
+        QTE_PUT32(data, max_regions + 1); /* hdr->maxRegions++ */
+    } else {
+        /* Existing window: bump its revision like the server's set(). */
+        revision = (int)QTE_GET32(data + QTE_REGION_HDR_SIZE + slot * 16 + 4) + 1;
+    }
+
+    if (nrects > 0) {
+        rect_off = qte_region_rects_used;
+        if (rect_off + nrects > QTE_MAX_REGIONS * QTE_RECTS_PER_REGION) {
+            rect_off = 0; /* wrap; dev-grade reuse */
+        }
+        memcpy(rectbase + rect_off * 16, rects, nrects * 16);
+        qte_region_rects_used = rect_off + nrects;
+        revision = revision ? revision : 1; /* add() + set() => >= 1 */
+    }
+
+    uint8_t *ent = data + QTE_REGION_HDR_SIZE + slot * 16;
+
+    QTE_PUT32(ent + 0, id);
+    QTE_PUT32(ent + 4, revision);
+    QTE_PUT32(ent + 8, nrects);
+    QTE_PUT32(ent + 12, rect_off);
+
+    if (qte_debug()) {
+        fprintf(stderr,
+                "qemu: QTE dummy: region slot %d: window %d, %d rects "
+                "(rev %d, off %d)\n", slot, id, nrects, revision, rect_off);
+    }
+}
+
+/* QWSFocusEvent {window, get_focus:1}: released when the client's
+ * pending focusWin matches the event window (waitForGetFocus). */
+static void qte_send_focus(struct qte_conn *c, int window, bool get)
+{
+    uint8_t simple[8];
+
+    QTE_PUT32(simple, window);
+    QTE_PUT32(simple + 4, get ? 1 : 0);
+    qte_send_frame(c->fd, QTE_EV_FOCUS, simple, sizeof(simple),
+                   NULL, 0);
+}
+
+/* QWSPropertyReplyEvent {window, property, len}; len -1 means "no
+ * such property", which is what an empty dummy server knows.  Clients
+ * spin in QWSDisplay::getProperty() until a reply arrives. */
+static void qte_send_property_reply(struct qte_conn *c, int property)
+{
+    uint8_t simple[12];
+
+    QTE_PUT32(simple, 0);                 /* window: unused */
+    QTE_PUT32(simple + 4, property);
+    QTE_PUT32(simple + 8, (uint32_t)-1);  /* len: not found */
+    qte_send_frame(c->fd, QTE_EV_PROPERTY_REPLY, simple,
+                   sizeof(simple), NULL, 0);
+}
+
+/* QCopChannel::isRegistered() blocks in waitForQCopResponse() until a
+ * QCopMessage event flagged is_response arrives.  The real server
+ * answers the internal "isRegistered()" command with "unkown"
+ * (sic — Trolltech's spelling) for unregistered channels.  simpleData
+ * {is_response, lchannel, lmessage, ldata} (bool occupies a full int
+ * slot); rawData = channel||message||data.  One NUL pad byte is
+ * appended because the client's setData() reads lmessage+1 bytes. */
+static void qte_send_qcop_unknown_response(struct qte_conn *c)
+{
+    static const uint8_t raw[] = { 'u', 'n', 'k', 'o', 'w', 'n', 0 };
+    uint8_t simple[16];
+
+    QTE_PUT32(simple, 1);       /* is_response */
+    QTE_PUT32(simple + 4, 0);   /* lchannel */
+    QTE_PUT32(simple + 8, 6);   /* lmessage: "unkown" */
+    QTE_PUT32(simple + 12, 0);  /* ldata */
+    qte_send_frame(c->fd, QTE_EV_QCOP_MESSAGE, simple, sizeof(simple),
+                   raw, sizeof(raw));
+}
+
+/* Best-effort UTF-16 -> ASCII extraction for the identify log line.
+ * QWSIdentifyCommand carries QString::unicode(), which on the wire is
+ * UTF-16 big-endian (QDataStream's default byte order), not native. */
+static void qte_describe_app_name(const uint8_t *raw, int raw_len,
+                                  char *out, size_t out_size)
+{
+    size_t o = 0;
+
+    out[0] = '\0';
+    if (!raw) {
+        return;
+    }
+    for (int i = 0; i + 1 < raw_len && o + 1 < out_size; i += 2) {
+        uint8_t hi = raw[i], lo = raw[i + 1];
+        if (hi == 0 && lo >= 0x20 && lo < 0x7f) {
+            out[o++] = lo;
+        }
+    }
+    out[o] = '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* Command handling (QWSServer::doClient dispatch)                     */
+/* ------------------------------------------------------------------ */
+
+static void qte_handle_command(struct qte_conn *c, uint32_t type,
+                               const uint8_t *simple, int simple_len,
+                               const uint8_t *raw, int raw_len)
+{
+    if (qte_debug()) {
+        fprintf(stderr, "qemu: QTE dummy << cmd %u (raw %d",
+                type, raw_len);
+        if (simple_len >= 4 && simple) {
+            fprintf(stderr, ", simple[0]=%u", QTE_GET32(simple));
+        }
+        fprintf(stderr, ")\n");
+        if (raw_len > 0) {
+            fprintf(stderr, "qemu: QTE dummy << raw:");
+            for (int i = 0; i < raw_len && i < 32; i++) {
+                fprintf(stderr, " %02x", raw[i]);
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+    switch (type) {
+    case QTE_CMD_CREATE:
+        /* invokeCreate(): hand out the next object id. */
+        qte_send_creation(c, qte_next_object_id());
+        break;
+
+    case 3: /* Region */
+        /* invokeRegion(): register the window in the shared region
+         * manager, then answer with the requested region echoed back
+         * as an expose — the ack bit releases the client's
+         * waitForRegionAck(), and the echoed rectangles are what the
+         * client repaints from. */
+        if (simple_len >= 8) {
+            int window = (int)QTE_GET32(simple);
+            int nrects = (int)QTE_GET32(simple + 4);
+
+            if (nrects > 0 && raw) {
+                int max_rects = raw_len / 16; /* QRect is 4 ints */
+
+                if (nrects > max_rects) {
+                    nrects = max_rects;
+                }
+            } else {
+                nrects = 0;
+            }
+            qte_region_register(window, nrects > 0 ? raw : NULL, nrects);
+            if (nrects > 0) {
+                /* Remember the shown window: input events (which the
+                 * client resolves via QWidget::find()) address it. */
+                c->winid = window;
+            }
+            qte_send_region_modify(c, window,
+                                   nrects > 0 ? raw : NULL, nrects,
+                                   nrects > 0);
+        }
+        break;
+
+    case 4: /* RegionMove */
+        /* QWSDisplay::moveRegion() also waits for the ack. */
+        if (simple_len >= 4) {
+            qte_send_region_ack(c, (int)QTE_GET32(simple));
+        }
+        break;
+
+    case 13: /* ChangeAltitude */
+        /* invokeSetAltitude() sets needAck and raises the window;
+         * QWSDisplay::setAltitude() blocks in waitForRegionAck().
+         * Answer with the same empty-region ack the real server sends
+         * (its unknown-window path acks immediately; a tracked window
+         * gets the ack via updateAllocation()). */
+        if (simple_len >= 4) {
+            qte_send_region_ack(c, (int)QTE_GET32(simple));
+        }
+        break;
+
+    case QTE_CMD_REQUEST_FOCUS:
+        /* invokeSetFocus() -> the server echoes a Focus event so the
+         * client's waitForGetFocus() can complete. */
+        if (simple_len >= 8) {
+            qte_send_focus(c, (int)QTE_GET32(simple),
+                           QTE_GET32(simple + 4) != 0);
+        }
+        break;
+
+    case QTE_CMD_GET_PROPERTY:
+        if (simple_len >= 8) {
+            qte_send_property_reply(c, (int)QTE_GET32(simple + 4));
+        }
+        break;
+
+    case QTE_CMD_QCOP_SEND: {
+        /* QCopChannel::answer(): only the internal "isRegistered()"
+         * command expects a response; "detach()" and channel
+         * messages (no subscribers) are silent. */
+        if (simple_len < 12 || !raw) {
+            break;
+        }
+        int clen = (int)QTE_GET32(simple);
+        int mlen = (int)QTE_GET32(simple + 4);
+        if (clen < 0 || mlen < 0 || clen + mlen > raw_len) {
+            break;
+        }
+        if (mlen == 14 && memcmp(raw + clen, "isRegistered()", 14) == 0) {
+            qte_send_qcop_unknown_response(c);
+        }
+        break;
+    }
+
+    case QTE_CMD_IDENTIFY:
+        /* invokeIdentify() just records the name; log it. */
+        if (simple_len >= 4 && raw) {
+            int id_len = (int)QTE_GET32(simple);
+            char name[48];
+            if (id_len > 0 && id_len <= raw_len) {
+                qte_describe_app_name(raw, id_len, name, sizeof(name));
+            } else {
+                name[0] = '\0';
+            }
+            fprintf(stderr,
+                    "qemu: QTE dummy server: client '%s' identified "
+                    "(cid %d)\n", name, c->cid);
+        }
+        break;
+
+    default:
+        /* Destroy, RegionDestroy, SetProperty family, selection,
+         * cursors, grabs, PlaySound (fire-and-forget), QCop channel
+         * registration/sending (no subscribers), IM commands,
+         * MoveCursor: the real server sends no reply for these
+         * either. */
+        break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Input event injection (Qt GUI thread -> QWS client)                 */
+/* ------------------------------------------------------------------ */
+
+/* Queued by qte_input_key()/qte_input_mouse() (called from the Qt GUI
+ * thread) and drained by the serving thread, which owns every write to
+ * the client socket.  A full queue drops events: input is transient by
+ * nature, and a stuck client must not wedge the producer. */
+#define QTE_INPUT_KEY   0
+#define QTE_INPUT_MOUSE 1
+#define QTE_INPUT_QUEUE 128
+
+struct qte_input_evt {
+    uint8_t  kind;    /* QTE_INPUT_KEY / QTE_INPUT_MOUSE */
+    uint16_t a, b;    /* key: unicode, keycode | mouse: x, y */
+    uint16_t state;   /* Qt2 ButtonState bits (mods for keys) */
+    int32_t  c;       /* key: unused | mouse: time (ms) */
+    int32_t  d;       /* key: flags (press|autorepeat bits) */
+};
+
+static struct qte_input_evt qte_input_q[QTE_INPUT_QUEUE];
+static unsigned qte_input_head, qte_input_tail;
+
+static void qte_input_push(const struct qte_input_evt *e)
+{
+    qte_lock();
+    unsigned next = (qte_input_head + 1) % QTE_INPUT_QUEUE;
+
+    if (next != qte_input_tail) {
+        qte_input_q[qte_input_head] = *e;
+        qte_input_head = next;
+    }
+    qte_unlock();
+}
+
+void qte_input_key(uint16_t unicode, uint16_t keycode, uint16_t mods,
+                   bool is_press, bool auto_repeat)
+{
+    struct qte_input_evt e = {
+        .kind  = QTE_INPUT_KEY,
+        .a     = unicode,
+        .b     = keycode,
+        .state = mods,
+        .c     = 0,
+        .d     = (is_press ? 1 : 0) | (auto_repeat ? 2 : 0),
+    };
+
+    qte_input_push(&e);
+}
+
+void qte_input_mouse(int x, int y, uint16_t state, int time_ms)
+{
+    struct qte_input_evt e = {
+        .kind  = QTE_INPUT_MOUSE,
+        .a     = (uint16_t)x,
+        .b     = (uint16_t)y,
+        .state = state,
+        .c     = time_ms,
+        .d     = 0,
+    };
+
+    qte_input_push(&e);
+}
+
+/* QWSKeyEvent::SimpleData {window, unicode, keycode, modifiers,
+ * is_press:1, is_auto_repeat:1}: 16 bytes; the two flag bits share
+ * one uint32 on the wire (bit 0 press, bit 1 autorepeat). */
+static void qte_send_key(struct qte_conn *c, uint16_t unicode,
+                         uint16_t keycode, uint16_t mods, uint32_t flags)
+{
+    uint8_t simple[16];
+
+    QTE_PUT32(simple, c->winid);
+    QTE_PUT16(simple + 4, unicode);
+    QTE_PUT16(simple + 6, keycode);
+    QTE_PUT32(simple + 8, mods);
+    QTE_PUT32(simple + 12, flags);
+    qte_send_frame(c->fd, QTE_EV_KEY, simple, sizeof(simple), NULL, 0);
+}
+
+/* QWSMouseEvent::SimpleData {window, x_root, y_root, state, time}. */
+static void qte_send_mouse(struct qte_conn *c, int x, int y,
+                           uint16_t state, int time_ms)
+{
+    uint8_t simple[20];
+
+    QTE_PUT32(simple, c->winid);
+    QTE_PUT32(simple + 4, x);
+    QTE_PUT32(simple + 8, y);
+    QTE_PUT32(simple + 12, state);
+    QTE_PUT32(simple + 16, time_ms);
+    qte_send_frame(c->fd, QTE_EV_MOUSE, simple, sizeof(simple), NULL, 0);
+}
+
+/* Deliver queued input to this connection.  Only QWS connections
+ * receive events; the window id is resolved here (the client tracks
+ * its own top-level window by it). */
+static void qte_pump_input(struct qte_conn *c)
+{
+    if (!c->qws) {
+        return;
+    }
+    for (;;) {
+        struct qte_input_evt e;
+
+        qte_lock();
+        if (qte_input_tail == qte_input_head) {
+            qte_unlock();
+            return;
+        }
+        e = qte_input_q[qte_input_tail];
+        qte_input_tail = (qte_input_tail + 1) % QTE_INPUT_QUEUE;
+        qte_unlock();
+
+        if (e.kind == QTE_INPUT_KEY) {
+            qte_send_key(c, e.a, e.b, e.state, (uint32_t)e.d);
+        } else {
+            qte_send_mouse(c, e.a, e.b, e.state, e.c);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Serving thread                                                      */
+/* ------------------------------------------------------------------ */
+
+/* Idle poll timeout: bounds the latency between an input event being
+ * queued by the GUI thread and reaching the client. */
+#define QTE_IO_POLL_MS 25
+
+static void qte_command_loop(struct qte_conn *c)
+{
+    for (;;) {
+        uint32_t type, raw_len;
+        struct pollfd pfd;
+        int pr;
+
+        qte_pump_input(c);
+        pfd.fd = c->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        pr = poll(&pfd, 1, QTE_IO_POLL_MS);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pr == 0) {
+            continue; /* idle tick; input pumped above */
+        }
+        if (!qte_read_u32(c->fd, &type)) {
+            break;
+        }
+        if (!qte_read_u32(c->fd, &raw_len)) {
+            break;
+        }
+        if (raw_len > QTE_MAX_FRAME_RAW) {
+            break; /* runaway frame: drop the client */
+        }
+
+        size_t idx = type < G_N_ELEMENTS(qte_cmd_simple_len)
+                   ? type : 0;
+        int simple_len = qte_cmd_simple_len[idx];
+        uint8_t *simple = NULL;
+        uint8_t *raw = NULL;
+
+        if (simple_len > 0) {
+            simple = g_malloc(simple_len);
+            if (!qte_read_exact(c->fd, simple, simple_len)) {
+                g_free(simple);
+                break;
+            }
+        }
+        if (raw_len > 0) {
+            raw = g_malloc(raw_len);
+            if (!qte_read_exact(c->fd, raw, raw_len)) {
+                g_free(simple);
+                g_free(raw);
+                break;
+            }
+        }
+
+        if (c->qws) {
+            qte_handle_command(c, type, simple, simple_len, raw,
+                               raw_len);
+        }
+        /* Sound-server connections: commands are discarded (the
+         * client never blocks waiting for a sound reply). */
+
+        g_free(simple);
+        g_free(raw);
+    }
+}
+
+static void *qte_dummy_serve(void *opaque)
+{
+    struct qte_conn *c = opaque;
+
+    if (c->qws) {
+        /* QWSServer::newConnection(): connected event, max-window-rect
+         * event, then 20 pre-provisioned object ids. */
+        qte_send_connected(c);
+        qte_send_max_window_rect(c);
+        for (int i = 0; i < QTE_PREPROVISION_OBJECTS; i++) {
+            qte_send_creation(c, qte_next_object_id());
+        }
+    }
+    qte_command_loop(c);
+    close(c->fd);
+    free(c);
+    return NULL;
+}
+
+static void qte_dummy_install_signal_handlers(void);
+
+int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
+                               size_t pathlen)
+{
+    struct qte_conn *c;
+    QemuThread thread;
+    int sv[2];
+
+    if (!qte_dummy_enabled()) {
+        return -1;
+    }
+
+    bool is_qte = qte_is_qte_pipe(sun_path, pathlen);
+    if (!is_qte && !qte_is_sound_pipe(sun_path, pathlen)) {
+        return -1;
+    }
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+        return -1;
+    }
+    if (dup2(sv[1], sockfd) < 0) {
+        int e = errno;
+        close(sv[0]);
+        close(sv[1]);
+        errno = e;
+        return -1;
+    }
+    if (sv[1] != sockfd) {
+        close(sv[1]);
+    }
+
+    c = g_new0(struct qte_conn, 1);
+    c->fd = sv[0];
+    c->qws = is_qte;
+    c->cid = qte_next_object_id();
+
+    qte_lock();
+    qte_active = true;
+    qte_unlock();
+
+    qte_dummy_install_signal_handlers();
+
+    qemu_thread_create(&thread, "qte-dummy", qte_dummy_serve, c,
+                       QEMU_THREAD_DETACHED);
+
+    fprintf(stderr,
+            "qemu: QTE dummy server: took over connect to '%s' (%s)\n",
+            sun_path, is_qte ? "QWS" : "sound");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* SysV create-on-demand                                               */
+/* ------------------------------------------------------------------ */
+
+/* Best-effort copy of the framebuffer backing file to @dest, so a
+ * run's final screen can be inspected after the backing file goes
+ * away.  Called from the cleanup path, which may run in signal
+ * context; the copy is small and only used for debugging, so the
+ * non-async-signal-safe I/O is acceptable here. */
+static void qte_dump_backing(const char *dest)
+{
+    int src = -1, out = -1;
+    char *buf = NULL;
+    ssize_t n;
+
+    src = open(qte_fb_backing, O_RDONLY);
+    if (src < 0) {
+        return;
+    }
+    out = open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) {
+        fprintf(stderr,
+                "qemu: QTE dummy: cannot open framebuffer dump '%s': %s\n",
+                dest, strerror(errno));
+        goto out;
+    }
+    buf = g_malloc(QTE_FB_MEM_SIZE);
+    while ((n = read(src, buf, QTE_FB_MEM_SIZE)) > 0) {
+        ssize_t written = 0;
+        ssize_t i;
+
+        /* The framebuffer is an opaque display surface: an LCD has
+         * no transparency, so regions the application never painted
+         * (left as transparent black in the backing file) must not
+         * reach image viewers as alpha holes — viewers composite
+         * them over a grey/white background and they show up as
+         * grey blobs.  Force the alpha channel (byte 3 of each
+         * little-endian ARGB pixel) to opaque on the way out. */
+        for (i = 3; i < n; i += 4) {
+            buf[i] = 0xff;
+        }
+        while (written < n) {
+            ssize_t w = write(out, buf + written, n - written);
+            if (w <= 0) {
+                break;
+            }
+            written += w;
+        }
+        if (written < n) {
+            break;
+        }
+    }
+    fprintf(stderr, "qemu: QTE dummy: framebuffer dumped to '%s'\n", dest);
+
+out:
+    g_free(buf);
+    if (out >= 0) {
+        close(out);
+    }
+    close(src);
+}
+
+static void qte_dummy_cleanup(void)
+{
+    static bool done;
+
+    if (done) {
+        return;
+    }
+    done = true;
+
+    /* Tell the Qt GUI thread to retire before the backing file goes
+     * away underneath it. */
+    qte_gui_stop();
+
+    for (int i = 0; i < qte_sysv_count; i++) {
+        if (qte_sysv[i].sem) {
+            semctl(qte_sysv[i].id, 0, IPC_RMID);
+        } else {
+            shmctl(qte_sysv[i].id, IPC_RMID, NULL);
+        }
+    }
+    if (qte_fb_backing) {
+        /* QEMU_QTE_FB_DUMP=<path>: keep a copy of the final screen.
+         * QEMU_QTE_FB_DUMP=1: use a pid-suffixed file in $TMPDIR. */
+        const char *dump = getenv("QEMU_QTE_FB_DUMP");
+
+        if (dump && dump[0] && strcmp(dump, "0") != 0) {
+            if (strcmp(dump, "1") == 0) {
+                char *auto_path = g_strdup_printf(
+                    "%s/qemu-qte-fb-dump-%d.raw", g_get_tmp_dir(),
+                    (int)getpid());
+                qte_dump_backing(auto_path);
+                g_free(auto_path);
+            } else {
+                qte_dump_backing(dump);
+            }
+        }
+        unlink(qte_fb_backing);
+    }
+    if (qte_marker_path && qte_marker_created) {
+        /* Only unlink what this process created; a marker left by
+         * another process may still be in use. */
+        unlink(qte_marker_path);
+    }
+}
+
+void qte_dummy_preexit(void)
+{
+    qte_dummy_cleanup();
+}
+
+/* Die quietly on SIGTERM/SIGINT (e.g. `timeout`): release the host
+ * resources first, then re-raise so the process exits with the
+ * expected signal status.  SA_RESETHAND puts the default disposition
+ * back before the raise. */
+static void qte_dummy_signal_handler(int sig)
+{
+    qte_dummy_cleanup();
+    raise(sig);
+}
+
+static void qte_dummy_install_signal_handlers(void)
+{
+    static bool installed;
+    struct sigaction sa;
+
+    if (installed) {
+        return;
+    }
+    installed = true;
+
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = qte_dummy_signal_handler;
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+}
+
+static void qte_track_sysv(key_t key, int id, bool sem)
+{
+    qte_lock();
+    if (!qte_atexit_done) {
+        qte_atexit_done = true;
+        atexit(qte_dummy_preexit);
+    }
+    if (qte_sysv_count < QTE_MAX_SYSV_TRACKED) {
+        qte_sysv[qte_sysv_count].key = key;
+        qte_sysv[qte_sysv_count].id = id;
+        qte_sysv[qte_sysv_count].sem = sem;
+        qte_sysv_count++;
+    }
+    qte_unlock();
+}
+
+/* Pre-create the SysV objects the absent QWS server would have keyed
+ * off ftok() of the socket path.  Called when the marker file appears,
+ * so the guest's ftok()s succeed and derive distinct keys (with the
+ * marker absent, ftok() fails and every key collapses to -1, which
+ * collides between the shared-ram and region-manager segments). */
+static void qte_precreate_sysv(uint64_t ino, uint64_t dev)
+{
+    key_t key_m = qte_ftok_key(ino, dev, QTE_PROJ_SHM);
+    key_t key_r = qte_ftok_key(ino, dev, QTE_PROJ_REGION);
+    key_t key_d = qte_ftok_key(ino, dev, QTE_PROJ_SEM);
+    int id;
+
+    /* QWSDisplayData::init(): the main shared ram segment. */
+    id = shmget(key_m, QTE_SHARED_RAM_SIZE, IPC_CREAT | 0600);
+    if (id >= 0) {
+        qte_track_sysv(key_m, id, false);
+    }
+
+    /* QWSRegionManager: header {maxRegions, maxRects} + index + rects.
+     * Keep the segment attached for window registration. */
+    id = shmget(key_r, QTE_REGION_SIZE, IPC_CREAT | 0600);
+    if (id >= 0) {
+        qte_track_sysv(key_r, id, false);
+        if (!qte_region_data) {
+            uint8_t *data = shmat(id, NULL, 0);
+
+            if (data != (void *)-1) {
+                QTE_PUT32(data, 0);  /* maxRegions */
+                QTE_PUT32(data + 4, QTE_MAX_REGIONS * QTE_RECTS_PER_REGION);
+                qte_region_data = data;
+            }
+        }
+    }
+
+    /* QLock: the display-lock semaphore, initialized like the real
+     * server's (SETVAL to QLock::MAX_LOCKS). */
+    {
+        union {
+            int val;
+        } arg;
+
+        id = semget(key_d, 1, IPC_CREAT | 0600);
+        if (id >= 0) {
+            arg.val = QTE_MAX_LOCKS;
+            semctl(id, 0, SETVAL, arg);
+            qte_track_sysv(key_d, id, true);
+        }
+    }
+}
+
+/* Ensure the marker file for a QTE socket path exists and return the
+ * path stat-family callers should use; for every other name this is
+ * just the normal path() redirection.  See qte-dummy.h. */
+const char *qte_stat_resolve(const char *pathname)
+{
+    if (!qte_dummy_enabled() || !pathname || pathname[0] != '/') {
+        return path(pathname);
+    }
+    if (!qte_is_qte_pipe(pathname, strlen(pathname))) {
+        return path(pathname); /* sound pipes are never ftok()'d */
+    }
+
+    qte_lock();
+    if (qte_marker_path && qte_marker_guest &&
+        strcmp(qte_marker_guest, pathname) == 0) {
+        const char *ret = qte_marker_path;
+
+        qte_unlock();
+        return ret;
+    }
+    qte_unlock();
+
+    /* Creation-style resolution: the data directory normally exists
+     * already (qws_dataDir() made it via the redirected mkdir). */
+    const char *resolved = path_create(pathname);
+    char *parent = g_path_get_dirname(resolved);
+    int fd;
+
+    mkdir(parent, 0700); /* EEXIST fine */
+    fd = open(resolved, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        qte_marker_created = true; /* this process created it */
+    } else if (errno == EEXIST) {
+        /* Another process (or an earlier run) left it behind. */
+        fd = open(resolved, O_WRONLY | O_CLOEXEC, 0600);
+    }
+    g_free(parent);
+    if (fd < 0) {
+        return path(pathname); /* let the normal resolution report it */
+    }
+
+    struct stat st;
+
+    if (fstat(fd, &st) == 0) {
+        qte_precreate_sysv(st.st_ino, st.st_dev);
+    }
+    close(fd);
+
+    qte_lock();
+    g_free(qte_marker_path);
+    g_free(qte_marker_guest);
+    qte_marker_path = g_strdup(resolved);
+    qte_marker_guest = g_strdup(pathname);
+    qte_unlock();
+
+    fprintf(stderr, "qemu: QTE dummy: socket marker '%s' in place\n",
+            resolved);
+    return qte_marker_path;
+}
+
+bool qte_dummy_create_shm(key_t key)
+{
+    if (!qte_active || !qte_dummy_enabled()) {
+        return false;
+    }
+    /* The real server creates the segment with qwsSharedRamSize and
+     * 0600; a fresh segment is zero-filled, which is exactly what the
+     * server's memset() leaves behind. */
+    int id = shmget(key, QTE_SHARED_RAM_SIZE, IPC_CREAT | 0600);
+    if (id < 0) {
+        return false;
+    }
+    qte_track_sysv(key, id, false);
+    fprintf(stderr,
+            "qemu: QTE dummy: created shared memory segment (key %u)\n",
+            (unsigned)key);
+    return true;
+}
+
+bool qte_dummy_create_sem(key_t key)
+{
+    if (!qte_active || !qte_dummy_enabled()) {
+        return false;
+    }
+    union {
+        int val;
+    } arg;
+
+    int id = semget(key, 1, IPC_CREAT | 0600);
+    if (id < 0) {
+        return false;
+    }
+    arg.val = QTE_MAX_LOCKS;
+    if (semctl(id, 0, SETVAL, arg) < 0) {
+        /* Leave it created; QLock tolerates a missing SETVAL only by
+         * blocking, but a failed SETVAL here would be a host problem. */
+        semctl(id, 0, IPC_RMID);
+        return false;
+    }
+    qte_track_sysv(key, id, true);
+    fprintf(stderr,
+            "qemu: QTE dummy: created display-lock semaphore (key %u)\n",
+            (unsigned)key);
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Framebuffer emulation                                               */
+/* ------------------------------------------------------------------ */
+
+/* Create the backing file once: a regular file of framebuffer size
+ * that stands in for /dev/fb<digits>.  All opens of the device share
+ * it, like a real framebuffer shared between clients. */
+static bool qte_fb_backing_ensure(void)
+{
+    if (qte_fb_backing) {
+        return true;
+    }
+
+    char *tmpl = g_strdup_printf("%s/qemu-qte-fb-XXXXXX",
+                                 g_get_tmp_dir());
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        g_free(tmpl);
+        return false;
+    }
+    if (ftruncate(fd, QTE_FB_MEM_SIZE) < 0) {
+        int e = errno;
+        close(fd);
+        unlink(tmpl);
+        g_free(tmpl);
+        errno = e;
+        return false;
+    }
+    /* QTE_FB_PATTERN=1: pre-fill with opaque magenta so dumps can
+     * distinguish "painted black" from "never painted" (a zeroed
+     * 32bpp pixel is transparent black). */
+    if (g_getenv("QTE_FB_PATTERN")) {
+        uint32_t pat = 0xFFFF00FF;
+        uint8_t buf[4096];
+
+        for (unsigned i = 0; i < sizeof(buf); i += 4) {
+            QTE_PUT32(buf + i, pat);
+        }
+        ssize_t left = QTE_FB_MEM_SIZE;
+        uint8_t *p = buf;
+
+        while (left > 0) {
+            ssize_t n = left < (ssize_t)sizeof(buf) ? left
+                                                    : (ssize_t)sizeof(buf);
+            if (write(fd, p, n) != n) {
+                break;
+            }
+            left -= n;
+        }
+    }
+    close(fd);
+
+    qte_lock();
+    if (!qte_atexit_done) {
+        qte_atexit_done = true;
+        atexit(qte_dummy_preexit);
+    }
+    qte_fb_backing = tmpl; /* ownership transferred */
+    qte_unlock();
+
+    /* QEMU_QTE_GUI=1: show the emulated screen in a Qt window and
+     * forward its mouse/keyboard input to the client (qte-gui.cpp;
+     * a no-op unless the build linked Qt). */
+    const char *gui = g_getenv("QEMU_QTE_GUI");
+
+    if (gui && gui[0] && strcmp(gui, "0") != 0) {
+        qte_gui_start(qte_fb_backing, QTE_FB_WIDTH, QTE_FB_HEIGHT);
+    }
+    return true;
+}
+
+int qte_dummy_fb_open(int flags, mode_t mode)
+{
+    if (!qte_active || !qte_dummy_enabled()) {
+        return -1;
+    }
+    if (!qte_fb_backing_ensure()) {
+        return -1;
+    }
+
+    int fd = open(qte_fb_backing, flags, mode);
+    if (fd < 0) {
+        return -1;
+    }
+    fprintf(stderr,
+            "qemu: QTE dummy framebuffer: /dev/fb<digits> backed by "
+            "'%s' (%dx%dx%d)\n", qte_fb_backing, QTE_FB_WIDTH,
+            QTE_FB_HEIGHT, QTE_FB_BPP);
+    return fd;
+}
+
+/* Recognize fds that refer to the backing file.  Identity is checked
+ * by (st_dev, st_ino) rather than by tracking fd numbers, so the
+ * answer stays correct after the guest closes and reuses the fd. */
+bool qte_dummy_fb_is(int fd)
+{
+    struct stat fst, bst;
+
+    if (!qte_active || !qte_dummy_enabled() || !qte_fb_backing) {
+        return false;
+    }
+    if (fstat(fd, &fst) < 0) {
+        return false;
+    }
+    if (stat(qte_fb_backing, &bst) < 0) {
+        return false;
+    }
+    return fst.st_dev == bst.st_dev && fst.st_ino == bst.st_ino;
+}
+
+/* Fill the guest-layout variable-screen info: 320x240, 32 bpp ARGB
+ * (the device's format), no margins or timing (nothing reads them on
+ * the client side; the values mirror a plausible packed-pixel panel). */
+static void qte_fb_fill_var(void *buf)
+{
+    qte_fb_var_screeninfo v;
+
+    memset(&v, 0, sizeof(v));
+    v.xres = QTE_FB_WIDTH;
+    v.yres = QTE_FB_HEIGHT;
+    v.xres_virtual = QTE_FB_WIDTH;
+    v.yres_virtual = QTE_FB_HEIGHT;
+    v.xoffset = 0;
+    v.yoffset = 0;
+    v.bits_per_pixel = QTE_FB_BPP;
+    v.grayscale = 0;
+    /* ARGB: pixels are 0xAARRGGBB (Qt2 stores QRgb directly). */
+    v.red.offset = 16;   v.red.length = 8;
+    v.green.offset = 8;  v.green.length = 8;
+    v.blue.offset = 0;   v.blue.length = 8;
+    v.transp.offset = 0; v.transp.length = 0;
+    v.nonstd = 0;
+    v.activate = 0;
+    v.height = 0;
+    v.width = 0;
+    v.pixclock = 0;
+    memcpy(buf, &v, sizeof(v));
+}
+
+/* Fill the guest-layout fixed-screen info.  line_length and smem_len
+ * are the two fields the Qt client actually consumes. */
+static void qte_fb_fill_fix(void *buf)
+{
+    qte_fb_fix_screeninfo f;
+
+    memset(&f, 0, sizeof(f));
+    memcpy(f.id, "QEMU QTE FB", 11);
+    f.smem_start = 0;
+    f.smem_len = QTE_FB_MEM_SIZE;
+    f.type = 0;            /* FB_TYPE_PACKED_PIXELS */
+    f.type_aux = 0;
+    f.visual = 2;          /* FB_VISUAL_TRUECOLOR */
+    f.xpanstep = 0;
+    f.ypanstep = 0;
+    f.ywrapstep = 0;
+    f.line_length = QTE_FB_LINE_LEN;
+    f.mmio_start = 0;
+    f.mmio_len = 0;
+    f.accel = 0;
+    memcpy(buf, &f, sizeof(f));
+}
+
+size_t qte_dummy_fb_ioctl_bufsize(unsigned long cmd)
+{
+    switch (cmd) {
+    case QTE_FBIOGET_VSCREENINFO:
+        return sizeof(qte_fb_var_screeninfo);
+    case QTE_FBIOGET_FSCREENINFO:
+        return sizeof(qte_fb_fix_screeninfo);
+    default:
+        return 0;
+    }
+}
+
+bool qte_dummy_fb_ioctl(unsigned long cmd, void *buf)
+{
+    switch (cmd) {
+    case QTE_FBIOGET_VSCREENINFO:
+        qte_fb_fill_var(buf);
+        return true;
+    case QTE_FBIOGET_FSCREENINFO:
+        qte_fb_fill_fix(buf);
+        return true;
+    default:
+        /* Anything else on the emulated device (FBIOPUT_VSCREENINFO,
+         * pan/blank, FBIOGETCMAP at 16 bpp which never comes, ...):
+         * accept silently. */
+        return true;
+    }
+}
+/* ------------------------------------------------------------------ */
+/* Qt GUI fallbacks                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Weak no-ops for the Qt GUI hooks: when the build links Qt, the
+ * strong definitions in qte-gui.cpp override these. */
+__attribute__((weak)) void qte_gui_start(const char *fb_path, int width,
+                                         int height)
+{
+    (void)fb_path;
+    (void)width;
+    (void)height;
+}
+
+__attribute__((weak)) void qte_gui_stop(void)
+{
+}

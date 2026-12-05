@@ -14,6 +14,7 @@ linux_user_ss.add(files(
   'linuxload.c',
   'main.c',
   'mmap.c',
+  'qte-dummy.c',
   'signal.c',
   'strace.c',
   'syscall.c',

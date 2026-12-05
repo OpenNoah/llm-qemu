@@ -1,0 +1,119 @@
+/* Qt/Embedded (Qt2) dummy QWS server and framebuffer emulation.
+ *
+ * Qt2 client/server windowing (QWS) talks to a screen server over a
+ * pathname AF_UNIX socket (/tmp/qtembedded-<id>/QtEmbedded-<id>, see
+ * QTE_PIPE in the Qt sources), plus a sound-server socket
+ * (/tmp/.qt_soundserver-<id>).  When no server is reachable, a
+ * connect() to such a path can be taken over by an in-process dummy
+ * server that speaks just enough of the QWS protocol for the client
+ * application to run: it identifies clients, pre-provisions object
+ * ids, acks region updates, answers focus/property/QCop queries, and
+ * advertises a display.
+ *
+ * The dummy's "display" is a 320x240x32 ARGB framebuffer (the real
+ * device's format — Qt2's 16 bpp drawing paths mangle colors): while
+ * a dummy connection is active, opens of /dev/fb<digits> are backed by
+ * a regular file (so the client's mmap-based drawing lands somewhere
+ * real) and the framebuffer ioctls are answered with fake geometry.
+ *
+ * The SysV shm segment and semaphore the real server would have
+ * created (keyed by ftok() of the socket path) are created on demand
+ * when the client's attach-form lookups fail with ENOENT.
+ *
+ * Every hook is a no-op unless a QTE socket connect has been taken
+ * over in this process, so unrelated programs are unaffected.  Set
+ * QEMU_QTE_DUMMY_SERVER=0 to disable the whole facility.
+ */
+
+#ifndef QEMU_QTE_DUMMY_H
+#define QEMU_QTE_DUMMY_H
+
+#include <stdbool.h>
+#include <sys/types.h>
+
+/* True if @path (NUL-terminated, at most @maxlen bytes readable)
+ * names a Qt/Embedded socket file:
+ *   /tmp/qtembedded-<digits>/QtEmbedded-<digits>   (QWS pipe)
+ *   /tmp/.qt_soundserver-<digits>                  (sound pipe)
+ */
+bool qte_socket_path(const char *path, size_t maxlen);
+
+/* True if @path names a framebuffer device: /dev/fb<digits>. */
+bool qte_fb_path(const char *path);
+
+/* Full resolver for stat-family lookups (drop-in for path()).  For a
+ * Qt/Embedded socket path: make sure the "pretend it exists" marker
+ * file is in place (and pre-create the SysV objects the absent QWS
+ * server would have keyed off it via ftok()), then return the path to
+ * stat — bypassing path(), whose miss-cache would otherwise pin the
+ * host path for the life of the process.  Every other name gets the
+ * normal path() redirection. */
+const char *qte_stat_resolve(const char *pathname);
+
+/* Take over a failed connect() to a Qt/Embedded socket: replace the
+ * endpoint behind @sockfd with an in-process dummy server (socketpair
+ * plus a detached serving thread).  Returns 0 on success; -1 if the
+ * facility is disabled or the takeover failed (the caller then keeps
+ * the original connect() error).  @pathlen bounds the readable bytes
+ * of @sun_path.
+ */
+int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
+                               size_t pathlen);
+
+/* True once this process has a QTE dummy connection: enables the
+ * shm/sem create-on-demand fixups and the framebuffer emulation. */
+bool qte_dummy_active(void);
+
+/* Release the host resources the dummy server owns (backing file,
+ * SysV objects created on demand).  Called from preexit_cleanup() on
+ * every guest-exit path; also installed for SIGTERM/SIGINT so a
+ * timeout-killed run does not leak.  Idempotent. */
+void qte_dummy_preexit(void);
+
+/* Create-on-demand for the SysV objects the absent QWS server would
+ * have created.  Called when an attach-form lookup (shmget(key,0,0) /
+ * semget(key,0,0)) failed with ENOENT.  qte_dummy_create_shm() makes
+ * the 32 KiB shared segment, qte_dummy_create_sem() the display-lock
+ * semaphore.  Return true if the object was created and the caller
+ * should retry the lookup. */
+bool qte_dummy_create_shm(key_t key);
+bool qte_dummy_create_sem(key_t key);
+
+/* Framebuffer emulation for /dev/fb<digits> opens while
+ * qte_dummy_active(): the device is backed by a regular file.
+ * qte_dummy_fb_open() returns the backing fd, or -1 to fall through
+ * to the real open.  qte_dummy_fb_is() recognizes such fds (by
+ * identity, so it stays correct across fd reuse); qte_dummy_fb_ioctl()
+ * answers framebuffer ioctls, writing the (little-endian, 32-bit
+ * target) guest-layout geometry into @buf (at least 160 bytes).
+ * Returns true when the ioctl was handled here.
+ */
+int  qte_dummy_fb_open(int flags, mode_t mode);
+bool qte_dummy_fb_is(int fd);
+
+/* Input injection for the QWS client, from the Qt GUI (qte-gui.cpp):
+ * key and mouse events are queued and delivered by the serving thread
+ * to the client's registered top-level window.  @mods/@state carry
+ * Qt2 ButtonState bits (qnamespace.h: ShiftButton 0x0008,
+ * ControlButton 0x0010, AltButton 0x0020, Keypad 0x4000, mouse
+ * buttons 0x0001/0x0002/0x0004), which is also what QWSKeyEvent and
+ * QWSMouseEvent put on the wire (the client stores state in a
+ * ushort). */
+void qte_input_key(uint16_t unicode, uint16_t keycode, uint16_t mods,
+                   bool is_press, bool auto_repeat);
+void qte_input_mouse(int x, int y, uint16_t state, int time_ms);
+
+/* Host-side Qt GUI for the emulated framebuffer (qte-gui.cpp): a
+ * window showing the backing file plus input forwarding.  A weak
+ * no-op lives here when the build does not link Qt; qte-gui.cpp
+ * overrides it.  qte_gui_start() is called once the backing file
+ * exists (QEMU_QTE_GUI=1); qte_gui_stop() from preexit cleanup. */
+void qte_gui_start(const char *fb_path, int width, int height);
+void qte_gui_stop(void);
+/* Bytes of guest buffer qte_dummy_fb_ioctl() writes for @cmd, or 0
+ * if the ioctl needs no buffer (the caller locks/unlocks that many
+ * bytes at the ioctl argument address). */
+size_t qte_dummy_fb_ioctl_bufsize(unsigned long cmd);
+bool qte_dummy_fb_ioctl(unsigned long cmd, void *buf);
+
+#endif /* QEMU_QTE_DUMMY_H */
