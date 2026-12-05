@@ -80,7 +80,6 @@
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QSurfaceFormat>
-#include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
 #include <QWidget>
@@ -137,12 +136,8 @@ class QtGuiController : public QObject
 {
 public:
     explicit QtGuiController(int scale)
-        : scale(scale),
-          selftest_taps(0)
+        : scale(scale)
     {
-        selftest_timer.setInterval(15 * 1000);
-        QObject::connect(&selftest_timer, &QTimer::timeout,
-                         this, &QtGuiController::selftest_timeout);
     }
 
 protected:
@@ -150,12 +145,9 @@ protected:
 
 private:
     QtDisplayWindow *window_for(int idx, int w, int h);
-    void selftest_timeout();
 
     QMap<int, QtDisplayWindow *> windows;
     int scale;
-    QTimer selftest_timer;
-    int selftest_taps;
 };
 
 /*
@@ -210,13 +202,6 @@ public:
     void updateRegion(int gw, int gh, int x, int y);
 
     /*
-     * Diagnostic (QEMU_QT_EXIT_TEST): programmatically click the
-     * Exit QEMU key in the management row — same signal path as a
-     * real mouse click.
-     */
-    void exit_test_click();
-
-    /*
      * The "Key Map" toggle: flip every keycap and
      * the D-pad's four directions into the key-map view — each prints
      * the QKeyCode it drives in the guest's matrix instead of its key
@@ -227,7 +212,7 @@ public:
 
     /*
      * The guest-frame child widget (painting and all guest input live
-     * there); the controller's selftest reaches it through this.
+     * there).
      */
     QtGuestFrame *guest_frame() const { return guest; }
 
@@ -750,17 +735,6 @@ void QtDisplayWindow::resizeEvent(QResizeEvent *e)
      */
 }
 
-void QtDisplayWindow::exit_test_click()
-{
-    /*
-     * click() emits clicked() exactly as a real mouse press/release
-     * would, so this exercises the whole chain: the Exit QEMU
-     * key/button -> qt_bridge_shutdown() -> SHUTDOWN_CAUSE_HOST_UI.
-     */
-    fprintf(stderr, "QEMU_QT: exit-test: clicking Exit QEMU key\n");
-    exit_key->click();
-}
-
 void QtDisplayWindow::paintEvent(QPaintEvent *ev)
 {
     /*
@@ -875,36 +849,7 @@ QtDisplayWindow *QtGuiController::window_for(int idx, int w, int h)
      * letterboxed into it) and keeps the scale factor the user
      * picked; the UPDATE event repaints it.
      */
-    if (idx == 0 && getenv("QEMU_QT_SELFTEST") &&
-        !selftest_timer.isActive()) {
-        selftest_timer.start();
-    }
-    if (idx == 0 && getenv("QEMU_QT_EXIT_TEST")) {
-        /*
-         * Diagnostic: verify the Exit QEMU button end to end without
-         * a host pointer — click it 10 s after the window is shown
-         * (the desktop must be up first for the exit to be visible).
-         */
-        QTimer::singleShot(10000, win, [win]() {
-            win->exit_test_click();
-        });
-    }
-    if (getenv("QEMU_QT_DEBUG")) {
-        fprintf(stderr, "QEMU_QT: window %d %dx%d (eff scale %d)\n",
-                idx, win->width(), win->height(), eff);
-    }
     return win;
-}
-
-void QtGuiController::selftest_timeout()
-{
-    if (++selftest_taps > 12) {
-        selftest_timer.stop();
-        return;
-    }
-    if (QtDisplayWindow *win = windows.value(0)) {
-        win->guest_frame()->selftest_tap();
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -969,18 +914,6 @@ void qt_bridge_gui_start(void)
         }
     }
     qt_controller = new QtGuiController(scale);
-
-    if (getenv("QEMU_QT_DEBUG")) {
-        if (QScreen *scr = QGuiApplication::primaryScreen()) {
-            fprintf(stderr,
-                "QEMU_QT: screen %dx%d dpr=%.2f available %dx%d\n",
-                scr->geometry().width(), scr->geometry().height(),
-                scr->devicePixelRatio(),
-                scr->availableGeometry().width(),
-                scr->availableGeometry().height());
-        }
-        fprintf(stderr, "QEMU_QT: initial scale factor %dx\n", scale);
-    }
 }
 
 /*

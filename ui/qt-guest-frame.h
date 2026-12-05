@@ -91,13 +91,6 @@ public:
      */
     static QRect image_rect(const QSize &win_size, const QSize &img_size);
 
-    /*
-     * Diagnostic (QEMU_QT_SELFTEST): tap the center of the image
-     * through the real input bridge, to exercise the Qt -> QEMU
-     * pointer path end to end.
-     */
-    void selftest_tap();
-
 protected:
     /* The frame's layout size (set_pinned_size()/set_free_size()). */
     QSize sizeHint() const override;
