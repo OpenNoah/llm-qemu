@@ -6,22 +6,21 @@
  *    pumped from the main loop (doc/qt-display.md, "Design"), so the
  *    window and its input run alongside the guest;
  *  - one window per guest display head (QtDisplayWindow): window
- *    lifecycle, exit key and event routing. The (lock-protected)
- *    guest framebuffer is drawn by a dedicated child widget,
- *    QtGuestFrame (qt-guest-frame.{h,cpp}), letterboxed and sized by
- *    QEMU_QT_SCALE (default 2): the guest frame is a nominal 320x240
- *    guest area (hardcoded for now) occupying N times that in
- *    *physical* monitor pixels (the Qt logical size divides by the
- *    screen's device pixel ratio), capped to the screen height on
- *    first show; the window is user-resizable, the real guest
- *    framebuffer is letterboxed into the area and mouse coordinates
- *    are mapped through the letterbox. With
- *    QEMU_QT_KEYPAD (console 0), the NP1500/NP1501 virtual keypad
- *    (qt-keypad.{h,cpp}) is merged into the window: a QGridLayout
- *    with a QEMU-management row (1x/2x/3x/4x guest screen size,
- *    Key Map, Exit QEMU) above the guest image,
- *    the top-shell D-pad and C/A/B/G keys flanking it, and the
- *    bottom-shell QWERTY block below.
+ *    lifecycle, exit key and event routing. The NP1500/NP1501
+ *    virtual keypad (qt-keypad.{h,cpp}) is merged into the window:
+ *    a VBox of a QEMU-management row (1x/2x/3x/4x guest screen
+ *    size, Key Map, Exit QEMU), an HBox with the guest image
+ *    flanked by the top-shell pin keys / D-pad (left) and the
+ *    C/A/B/G keys (right), and the bottom-shell QWERTY block
+ *    below. The (lock-protected) guest framebuffer is drawn by a
+ *    dedicated child widget, QtGuestFrame (qt-guest-frame.{h,cpp}),
+ *    letterboxed and sized by QEMU_QT_SCALE (default 2): the guest
+ *    frame is a nominal 320x240 guest area (hardcoded for now)
+ *    occupying N times that in *physical* monitor pixels (the Qt
+ *    logical size divides by the screen's device pixel ratio),
+ *    capped to the screen height on first show; the real guest
+ *    framebuffer is letterboxed into the area and mouse
+ *    coordinates are mapped through the letterbox.
  *    QtGuestFrame also owns all guest input: keyboard via the QKeyCode
  *    bridge (like the SDL2 driver), pointer input as absolute guest
  *    coordinates when the guest has an absolute input device (e.g. the
@@ -82,6 +81,7 @@
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWindow>
 #include <QWidget>
 
 /* ------------------------------------------------------------------ */
@@ -144,15 +144,6 @@ public:
                          this, &QtGuiController::selftest_timeout);
     }
 
-    /*
-     * Guest screen size factor (the management row's 1x..4x buttons
-     * and QEMU_QT_SCALE): resize every window now and use it for the
-     * windows created afterwards (the guest frame then occupies N
-     * times the nominal 320x240 guest area in physical monitor
-     * pixels).
-     */
-    void set_scale(int s);
-
 protected:
     bool event(QEvent *e) override;
 
@@ -180,6 +171,31 @@ private:
 static QApplication *qt_app = nullptr;
 static QtGuiController *qt_controller = nullptr;
 
+/*
+ * Let Qt deliver the pending repaint (see the update() calls next
+ * to the qt_flush_wayland_commit() calls below), so the commit
+ * carrying the just-changed size hints is *issued* before the next
+ * stage's requests are queued.
+ *
+ * Needed to split a scale transition into two commits (see
+ * apply_scale()): mutter processes the client resize a commit
+ * carries before it applies that same commit's new min/max size
+ * hints, so a commit carrying both a resize and new hints clamps
+ * the resize against the previous factor's (stale) pin — and the
+ * compositor's size record, still at the previous factor's
+ * dimensions, is re-sent to the client on the next state change
+ * (a resize grab, a focus change), making the window jump back to
+ * the previous factor's size. A hints-only commit issued before
+ * the geometry commit keeps the resize valid against the hints the
+ * compositor already has. One event loop turn is enough: issued
+ * order is enough — both commits travel the same socket, so mutter
+ * sees them in that order even if the wire flush is still pending.
+ */
+static void qt_flush_wayland_commit()
+{
+    QCoreApplication::processEvents();
+}
+
 class QtDisplayWindow : public QWidget
 {
 public:
@@ -194,13 +210,13 @@ public:
 
     /*
      * Diagnostic (QEMU_QT_EXIT_TEST): programmatically click the
-     * Exit QEMU key (merged keypad) or button (no-keypad mode) —
-     * same signal path as a real mouse click.
+     * Exit QEMU key in the management row — same signal path as a
+     * real mouse click.
      */
     void exit_test_click();
 
     /*
-     * The "Key Map" toggle (keypad mode only): flip every keycap and
+     * The "Key Map" toggle: flip every keycap and
      * the D-pad's four directions into the key-map view — each prints
      * the QKeyCode it drives in the guest's matrix instead of its key
      * print — and back on the next click. No dialog, no input change:
@@ -230,44 +246,21 @@ protected:
     void resizeEvent(QResizeEvent *) override;
 
 private:
-    /* Reposition the exit button (bottom-right, no-keypad mode). */
-    void layout_exit_btn();
-    /* Window size for a (gw, gh) guest image area. */
-    QSize guest_size(int gw, int gh) const;
-    /* Apply the scale factor: resize to guest_size(gw, gh) at it. */
+    /* The nominal guest image area for scale factor s (logical px). */
+    QSize nominal_guest_area(int s) const;
+    /* Apply the scale factor: pin the frame at the nominal area. */
     void apply_scale();
-    /*
-     * The 1x..4x buttons describe the nominal size only: once the
-     * user has resized the window, the guest frame no longer matches
-     * the lit factor, so the lit button is deactivated (unchecked)
-     * until a factor is picked again — a factor click then resizes
-     * the window back to the nominal size.
-     */
-    void deactivate_scale_lit();
 
     int idx;
     int scale;  /* guest screen size factor (N x the nominal guest area) */
-    /*
-     * Set by apply_scale() around its resize(): the resizeEvent()s
-     * it produces are programmatic (a factor was picked) and must
-     * not be read as user resizes — size comparison can't tell the
-     * two apart (the window's settled size doesn't exactly match
-     * guest_size(), e.g. the startup layout race). An event belongs
-     * to the operation only when it lands on pending_scale_target:
-     * un-maximizing first emits an intermediate restore event.
-     */
-    bool pending_scale_resize;
-    QSize pending_scale_target;
     QtGuestFrame *guest;
-    QPushButton *exit_btn;
 
     /*
-     * The merged NP1500 virtual keypad (QEMU_QT_KEYPAD, console 0):
-     * all children of this window, kept in the constructor's
-     * QGridLayout (row 0: management row, row 1: D-pad | guest |
-     * C/A/B/G, row 2: the QWERTY block).
+     * The merged NP1500 virtual keypad: all children of this
+     * window, kept in the constructor's box layout (management
+     * row | D-pad + pin keys / guest / C/A/B/G | the QWERTY
+     * block).
      */
-    bool keypad_mode;
     QtKeypad *keypad;    /* the bottom-shell QWERTY block */
     QWidget *mgmt;       /* the QEMU-management row */
     QtDpad *dpad;        /* the top-shell 4-directional key */
@@ -276,7 +269,7 @@ private:
     QWidget *pin_keys;  /* the dedicated pin keys (Power + 3 toggles) */
     QPushButton *keymap_btn;  /* the Key Map toggle button */
     bool keymap_view;  /* the Key Map toggle state (keycaps show qcodes) */
-    QButtonGroup *scale_group;  /* the 1x..4x guest size buttons (keypad mode) */
+    QButtonGroup *scale_group;  /* the 1x..4x guest size buttons */
 };
 
 /* ------------------------------------------------------------------ */
@@ -285,11 +278,8 @@ private:
 QtDisplayWindow::QtDisplayWindow(int idx, int scale)
     : idx(idx)
     , scale(scale < 1 ? 1 : scale)
-    , pending_scale_resize(false)
-    , pending_scale_target()
+
     , guest(nullptr)
-    , exit_btn(nullptr)
-    , keypad_mode(idx == 0 && getenv("QEMU_QT_KEYPAD") != nullptr)
     , keypad(nullptr)
     , mgmt(nullptr)
     , dpad(nullptr)
@@ -319,185 +309,264 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
      */
     guest = new QtGuestFrame(idx, this);
 
-    if (keypad_mode) {
-        /*
-         * The NP1500/NP1501 virtual keypad merged into this window
-         * (doc/qt-display.md): the physical clamshell layout as a
-         * QGridLayout —
-         *
-         *   row 0: the QEMU-management row (host controls: Key Map,
-         *          Exit QEMU — the window's former exit button, moved
-         *          here);
-         *   row 1: the dedicated pin keys at the top of the D-pad
-         *          column, below the management row (qt_keypad_
-         *          pin_keys(): Power — the device's physical power
-         *          button, pin 0/f12 — plus the USB port / Charging /
-         *          SD card state toggles, pins 2/1/3, f10/f9/f11) |
-         *          the guest image (spanning rows 1-2) | the 4 keys
-         *          right of the screen (the device's C/A/B/G, printed
-         *          Back/PgUp/PgDown/Enter; C/G duplicate 返回/输入 so
-         *          the keymap sends them as Fn keys F5/F4; the round
-         *          element among them is decoration);
-         *   row 2: the top-shell D-pad, below the pin keys in the
-         *          same column;
-         *   row 3: the bottom-shell QWERTY block (QtKeypad).
-         *
-         * Every device key drives console 0 through the same
-         * qt_bridge_key() path as the host keyboard; the keycaps are
-         * NoFocus children, so the guest frame keeps keyboard focus.
-         */
-        keypad = new QtKeypad(idx, this);
-        dpad = new QtDpad(idx, qt_app, this);
-        top_keys = qt_keypad_top_keys(idx, this);
+    /*
+      * The NP1500/NP1501 virtual keypad merged into this window
+      * (doc/qt-display.md): the physical clamshell layout as a
+      * VBox of HBoxes/VBoxes —
+      *
+      *   top: the QEMU-management row (host controls: Key Map,
+      *         Exit QEMU — the window's former exit button, moved
+      *         here);
+      *   middle (an HBox): the dedicated pin keys at the top of
+      *         the left column (qt_keypad_pin_keys(): Power —
+      *         the device's physical power button, pin 0/f12 —
+      *         plus the USB port / Charging / SD card state
+      *         toggles, pins 2/1/3, f10/f9/f11) with the
+      *         top-shell D-pad centered below it by stretches |
+      *         the guest image (all of the middle row's surplus
+      *         space goes to it) | the 4 keys right of the screen
+      *         (the device's C/A/B/G, printed
+      *         Back/PgUp/PgDown/Enter; C/G duplicate 返回/输入 so
+      *         the keymap sends them as Fn keys F5/F4; the round
+      *         element among them is decoration), centered
+      *         vertically by stretches;
+      *   bottom (an HBox): the bottom-shell QWERTY block
+      *         (QtKeypad), centered by stretches.
+      *
+      * Every device key drives console 0 through the same
+      * qt_bridge_key() path as the host keyboard; the keycaps are
+      * NoFocus children, so the guest frame keeps keyboard focus.
+      */
+    keypad = new QtKeypad(idx, this);
+    dpad = new QtDpad(idx, qt_app, this);
+    top_keys = qt_keypad_top_keys(idx, this);
 
-        /*
-         * The device's dedicated pin keys (np1501/keymap.yaml
-         * pin-0..3): Power (press/release) below it the USB port /
-         * Charging / SD card state toggles — see qt_keypad_pin_keys()
-         * in qt-keypad.cpp for the wiring and each pin's meaning.
-         */
-        pin_keys = qt_keypad_pin_keys(idx, this);
+    /*
+     * The device's dedicated pin keys (np1501/keymap.yaml
+     * pin-0..3): Power (press/release) below it the USB port /
+     * Charging / SD card state toggles — see qt_keypad_pin_keys()
+     * in qt-keypad.cpp for the wiring and each pin's meaning.
+     */
+    pin_keys = qt_keypad_pin_keys(idx, this);
 
-        /* the QEMU-management row: host controls, not guest keys */
-        mgmt = new QWidget(this);
-        QHBoxLayout *mh = new QHBoxLayout(mgmt);
-        mh->setContentsMargins(0, 0, 0, 0);
-        QLabel *tag = new QLabel("QEMU", mgmt);
-        tag->setStyleSheet("color: #8a8a8a;");
-        exit_key = new QtKeypadKey("Exit QEMU", QString(), 0, idx,
-                                   mgmt, /* host_action */ true);
-        exit_key->setFixedSize(88, 24);
+    /* the QEMU-management row: host controls, not guest keys */
+    mgmt = new QWidget(this);
+    QHBoxLayout *mh = new QHBoxLayout(mgmt);
+    mh->setContentsMargins(0, 0, 0, 0);
+    /* the row's left label: names the 1x..4x scale buttons it
+     * precedes */
+    QLabel *tag = new QLabel("Scale", mgmt);
+    tag->setStyleSheet("color: #8a8a8a;");
+    exit_key = new QtKeypadKey("Exit QEMU", QString(), 0, idx,
+                               mgmt, /* host_action */ true);
+    exit_key->setFixedSize(88, 24);
 
-        /*
-         * The keycap-style button palette shared by the Key Map
-         * toggle and the 1x..4x guest size buttons: mirrors the
-         * keycap palette of QtKeypadKey's paintEvent (dark body,
-         * blue while active — the buttons stay lit with their
-         * state, :checked not :pressed).
-         */
-        static const char mgmt_btn_style[] =
-            "QPushButton { background: #303030; color: #eeeeee;"
-            "  border: 1px solid #1a1a1a; border-radius: 4px; }"
-            "QPushButton:hover { background: #3d3d3d; }"
-            "QPushButton:checked { background: #24507e;"
-            "  border-color: #4a7ab5; }";
+    /*
+     * The keycap-style button palette shared by the Key Map
+     * toggle and the 1x..4x guest size buttons: mirrors the
+     * keycap palette of QtKeypadKey's paintEvent (dark body,
+     * blue while active — the buttons stay lit with their
+     * state, :checked not :pressed).
+     */
+    static const char mgmt_btn_style[] =
+        "QPushButton { background: #303030; color: #eeeeee;"
+        "  border: 1px solid #1a1a1a; border-radius: 4px; }"
+        "QPushButton:hover { background: #3d3d3d; }"
+        "QPushButton:checked { background: #24507e;"
+        "  border-color: #4a7ab5; }";
 
-        /*
-         * Toggles the keycaps' key-map display. A plain checkable
-         * button, not a QtKeypadKey: it is a host control with no
-         * matrix keycap of its own.
-         */
-        keymap_btn = new QPushButton("Key Map", mgmt);
-        keymap_btn->setFocusPolicy(Qt::NoFocus);
-        keymap_btn->setCheckable(true);
-        keymap_btn->setFixedSize(72, 24);
-        keymap_btn->setStyleSheet(mgmt_btn_style);
-        QObject::connect(keymap_btn, &QPushButton::clicked, this,
-                         [this]() { show_keymap(); });
+    /*
+     * Toggles the keycaps' key-map display. A plain checkable
+     * button, not a QtKeypadKey: it is a host control with no
+     * matrix keycap of its own.
+     */
+    keymap_btn = new QPushButton("Key Map", mgmt);
+    keymap_btn->setFocusPolicy(Qt::NoFocus);
+    keymap_btn->setCheckable(true);
+    keymap_btn->setFixedSize(72, 24);
+    keymap_btn->setStyleSheet(mgmt_btn_style);
+    QObject::connect(keymap_btn, &QPushButton::clicked, this,
+                     [this]() { show_keymap(); });
 
-        mh->addWidget(tag);
-        mh->addStretch();
+    mh->addWidget(tag);
 
-        /*
-         * Guest screen size (1x..4x): the guest frame occupies N
-         * times the nominal 320x240 guest area in *physical*
-         * monitor pixels (HiDPI: the Qt logical size divides by the
-         * screen's device pixel ratio). One lit at a time; the
-         * window's current factor starts lit.
-         *
-         * The group is deliberately NOT exclusive: Qt refuses to
-         * uncheck a lit button that belongs to an exclusive group
-         * (QAbstractButton::setChecked(false) silently returns),
-         * which would make "deactivate on user resize" impossible.
-         * Exclusivity is maintained in the buttonToggled handler
-         * below instead.
-         */
-        scale_group = new QButtonGroup(mgmt);
-        scale_group->setExclusive(false);
-        for (int s = 1; s <= 4; s++) {
-            QPushButton *b = new QPushButton(QString("%1x").arg(s),
-                                             mgmt);
-            b->setFocusPolicy(Qt::NoFocus);
-            b->setCheckable(true);
-            b->setFixedSize(30, 24);
-            b->setStyleSheet(mgmt_btn_style);
-            scale_group->addButton(b, s);
-            mh->addWidget(b);
-        }
-        if (QAbstractButton *cur = scale_group->button(scale)) {
-            cur->setChecked(true);
-        }
-        QObject::connect(scale_group, &QButtonGroup::buttonToggled, this,
-                         [this](QAbstractButton *b, bool on) {
-                             if (!on) {
-                                 return;
-                             }
+    /*
+     * Guest screen size (1x..4x): the guest frame occupies N
+     * times the nominal 320x240 guest area in *physical*
+     * monitor pixels (HiDPI: the Qt logical size divides by the
+     * screen's device pixel ratio). One lit at a time; the
+     * window's current factor starts lit.
+     *
+     * The group is deliberately NOT exclusive: it must end up
+     * with no checked button when the user re-clicks the lit
+     * factor (all deactivated — the guest frame then changes
+     * freely, see the buttonToggled handler below), and Qt
+     * refuses to uncheck a lit button that belongs to an
+     * exclusive group (QAbstractButton::setChecked(false)
+     * silently returns). Exclusivity is maintained in the
+     * buttonToggled handler below instead.
+     */
+    scale_group = new QButtonGroup(mgmt);
+    scale_group->setExclusive(false);
+    for (int s = 1; s <= 4; s++) {
+        QPushButton *b = new QPushButton(QString("%1x").arg(s),
+                                         mgmt);
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setCheckable(true);
+        b->setFixedSize(30, 24);
+        b->setStyleSheet(mgmt_btn_style);
+        scale_group->addButton(b, s);
+        mh->addWidget(b);
+    }
+    QObject::connect(scale_group, &QButtonGroup::buttonToggled, this,
+                     [this](QAbstractButton *b, bool on) {
+                         if (on) {
                              /*
                               * The group is non-exclusive, so
-                              * exclusivity is managed here: clear
-                              * the other factors before applying
-                              * the chosen one (unchecking a sibling
-                              * re-enters this handler with on=false
-                              * only, which returns above).
+                              * exclusivity is managed here:
+                              * clear the other factors before
+                              * applying the chosen one
+                              * (unchecking a sibling re-enters
+                              * this handler with on=false only,
+                              * which is handled below).
                               */
                              for (QAbstractButton *other
                                       : scale_group->buttons()) {
-                                 if (other != b && other->isChecked()) {
+                                 if (other != b
+                                     && other->isChecked()) {
                                      other->setChecked(false);
                                  }
                              }
-                             qt_controller->set_scale(scale_group->id(b));
-                         });
-        mh->addSpacing(10);
-        mh->addWidget(keymap_btn);
-        mh->addWidget(exit_key);
+                             set_scale(scale_group->id(b));
+                         } else if (scale_group->checkedButton()
+                                    == nullptr) {
+                             /*
+                              * All scale factors deactivated
+                              * (the lit factor was re-clicked):
+                              * free the guest frame around
+                              * its nominal 1x size (see
+                              * set_free_size()); the window
+                              * keeps its current size and
+                              * becomes user-resizable again
+                              * (apply_scale() had pinned its
+                              * maximum to the layout
+                              * minimum); a factor click
+                              * re-pins both (apply_scale()).
+                              */
+                             /*
+                               * Loosen the maximum first and let that hint commit flush
+                               * before the layout minimum drops (see qt_flush_wayland_commit()):
+                               * freeing the frame can grow the window (it was pinned smaller
+                               * than the layout minimum), and that resize must be valid
+                               * against the hints mutter already has - with the maximum still
+                               * pinned it would be clamped.
+                               */
+                             setMaximumSize(QWIDGETSIZE_MAX,
+                                            QWIDGETSIZE_MAX);
+                             update();
+                             qt_flush_wayland_commit();
+                             guest->set_free_size(
+                                                  nominal_guest_area(1));
+                         }
+                     });
+    /*
+     * Left-aligned: the scale buttons sit flush after the tag;
+     * the stretch pushes the Key Map / Exit buttons to the right
+     * edge.
+     */
+    mh->addStretch();
+    mh->addSpacing(10);
+    mh->addWidget(keymap_btn);
+    mh->addWidget(exit_key);
 
-        QGridLayout *grid = new QGridLayout(this);
-        grid->setContentsMargins(8, 8, 8, 8);
-        grid->setSpacing(8);
-        grid->addWidget(mgmt, 0, 0, 1, 3);
-        grid->addWidget(pin_keys, 1, 0);
-        /*
-         * AlignCenter: the guest is pinned to the nominal size by
-         * apply_scale() (setFixedSize), so when the window is wider
-         * than the natural layout (the fixed-size keypad frame at
-         * small scale factors) the frame stays its size and is
-         * centered in the stretched cell instead of growing with it.
-         */
-        grid->addWidget(guest, 1, 1, 2, 1, Qt::AlignCenter);
-        grid->addWidget(top_keys, 1, 2, 2, 1, Qt::AlignCenter);
-        grid->addWidget(dpad, 2, 0, Qt::AlignCenter);
-        grid->addWidget(keypad, 3, 0, 1, 3);
-        grid->setColumnStretch(1, 1);
-        /*
-         * All the stretch goes to the D-pad row: the pin keys stay
-         * flush below the management row, the D-pad keeps its
-         * centered place next to the guest.
-         */
-        grid->setRowStretch(2, 1);
+    /*
+     * The window layout — a VBox of the management row, the
+     * middle row (an HBox), and the keypad row (an HBox):
+     *
+     *   mgmt (full width)
+     *   [pin_keys, stretch,        [stretch]  [guest
+     *    dpad, stretch]  [stretch] (stretch  [stretch,
+     *   (left VBox)               1)]        top_keys,
+     *                                                  stretch]
+     *                                                 (right VBox)
+     *   [stretch, keypad, stretch] (bottom HBox)
+     *
+     * The only stretch factor goes to the guest; the stretches
+     * on either side of it take whatever surplus its size
+     * policy doesn't, centering it between the left and right
+     * columns. The D-pad, the top-shell buttons, and the keypad
+     * are centered by the stretches around them.
+     */
+    QVBoxLayout *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(8, 8, 8, 8);
+    outer->setSpacing(8);
+    outer->addWidget(mgmt);
 
-        /* start sized so the guest image keeps its normal size */
-        apply_scale();
+    QHBoxLayout *mid = new QHBoxLayout();
+    mid->setSpacing(8);
+    QVBoxLayout *left = new QVBoxLayout();
+    left->setSpacing(8);
+    left->addWidget(pin_keys);
+    /*
+     * Stretches on either side of the D-pad absorb any vertical
+     * surplus in the middle row, centering it.
+     */
+    left->addStretch();
+    left->addWidget(dpad);
+    left->addStretch();
+    QVBoxLayout *right = new QVBoxLayout();
+    right->setSpacing(8);
+    /*
+     * Stretches on top and bottom of the top-shell buttons
+     * right of the screen (C/A/B/G) keep them at their natural
+     * size.
+     */
+    right->addStretch();
+    right->addWidget(top_keys);
+    right->addStretch();
+    mid->addLayout(left);
+    /*
+     * The guest carries the only stretch factor: first claim on
+     * any horizontal surplus, capped by its size policy —
+     * pinned to the lit factor it is Fixed at the factor's
+     * nominal size; with all factors deactivated it drops its
+     * hint to the nominal 1x size and gains the MinimumExpanding
+     * size policy (set_free_size()), so it fills all the space
+     * available, never below the 1x size. A factor click
+     * re-pins it (apply_scale()). The stretches on either side
+     * take whatever surplus the guest's policy doesn't,
+     * centering it between the left and right columns.
+     */
+    mid->addStretch();
+    mid->addWidget(guest, 1);
+    mid->addStretch();
+    mid->addLayout(right);
+    outer->addLayout(mid);
+
+    QHBoxLayout *bottom = new QHBoxLayout();
+    bottom->setSpacing(8);
+    /*
+     * Stretches on either side of the keypad absorb any
+     * horizontal surplus, keeping the keypad centered.
+     */
+    bottom->addStretch();
+    bottom->addWidget(keypad);
+    bottom->addStretch();
+    outer->addLayout(bottom);
+
+    /*
+     * Click the button for the initial scale factor: the click
+     * emits the button's signals, and the buttonToggled handler
+     * (connected above) drives the initial sizing — the same path
+     * a factor click takes. A factor without a button
+     * (QEMU_QT_SCALE above 4) has no signal to send, so size it
+     * directly.
+     */
+    if (QAbstractButton *cur = scale_group->button(scale)) {
+        cur->click();
     } else {
         apply_scale();
-        guest->setGeometry(0, 0, width(), height());
-
-        /*
-         * Small overlay button (bottom-right corner) that requests a
-         * guest poweroff — same path as closing the window
-         * (qt_bridge_shutdown -> SHUTDOWN_CAUSE_HOST_UI). NoFocus
-         * keeps the keyboard going to the guest; as a child widget
-         * it also naturally swallows its own mouse events (no guest
-         * input while over the button).
-         */
-        exit_btn = new QPushButton("Exit QEMU", this);
-        exit_btn->setFocusPolicy(Qt::NoFocus);
-        exit_btn->setFixedSize(76, 22);
-        layout_exit_btn();
-        QObject::connect(exit_btn, &QPushButton::clicked, this,
-                         []() { qt_bridge_shutdown(); });
-    }
-}
+    }}
 
 void QtDisplayWindow::show_keymap()
 {
@@ -516,24 +585,20 @@ void QtDisplayWindow::show_keymap()
     keymap_btn->setChecked(keymap_view);
 }
 
-QSize QtDisplayWindow::guest_size(int gw, int gh) const
+QSize QtDisplayWindow::nominal_guest_area(int s) const
 {
-    if (!keypad_mode) {
-        return QSize(gw, gh);
-    }
     /*
-     * The fixed frame around the guest image: the side columns
-     * (D-pad column + C/A/B/G) for the width, the management row +
-     * key block for the height, each with the grid margins/spacing
-     * (4 rows: 2 margins + 3 spacings = 6 * 8 — the pin-keys row sits
-     * inside the guest's row span). Never narrower than the key block
-     * (centered in the panel).
+     * `s` times the nominal 320x240 guest area, in *physical*
+     * monitor pixels. Qt sizes are logical (physical = logical x
+     * device pixel ratio), so divide — on a 2x HiDPI monitor 2x is a
+     * 320x240 logical area, on a 1x display a 640x480 one.
      */
-    int frame_w = dpad->width() + top_keys->width() + 4 * 8;
-    int frame_h = mgmt->sizeHint().height() + keypad->sizeHint().height()
-                  + 6 * 8;
-    return QSize(qMax(gw + frame_w, keypad->sizeHint().width()),
-                 gh + frame_h);
+    double dpr = devicePixelRatioF();
+    if (dpr <= 0.0) {
+        dpr = 1.0;
+    }
+    return QSize(qMax(1, (int)qRound(kGuestW * s / dpr)),
+                 qMax(1, (int)qRound(kGuestH * s / dpr)));
 }
 
 void QtDisplayWindow::set_scale(int s)
@@ -544,139 +609,144 @@ void QtDisplayWindow::set_scale(int s)
 
 void QtDisplayWindow::apply_scale()
 {
+    QSize area = nominal_guest_area(scale);
+
     /*
-     * The guest frame occupies `scale` times the nominal 320x240
-     * guest area in *physical* monitor pixels. Qt sizes are logical
-     * (physical = logical x device pixel ratio), so divide — on a
-     * 2x HiDPI monitor 2x is a 320x240 logical area, on a 1x
-     * display a 640x480 one.
+     * Set the frame's size to exactly match the selected scale:
+     * fixed at the nominal guest area — it cannot shrink or
+     * expand. The frame's size policy/sizeHint is all that
+     * changes, and the box layout positions it.
+     *
+     * Resizing the window must come after activating the layout:
+     * the frame's size change invalidates the layout, and
+     * activating it settles the window's minimumSize (Qt syncs a
+     * top-level window's minimum from the layout's total
+     * minimum in QLayout::activate()); resizing first would
+     * clamp to the previous factor's larger minimum. The window's
+     * maximum size is pinned to the same value, so the window is
+     * not user-resizable while a factor is lit; re-clicking the
+     * lit factor frees the frame and the window (buttonToggled
+     * handler). Window resize events are ignored (see
+     * resizeEvent()).
      */
-    double dpr = devicePixelRatioF();
-    if (dpr <= 0.0) {
-        dpr = 1.0;
-    }
-    int glw = qMax(1, (int)qRound(kGuestW * scale / dpr));
-    int glh = qMax(1, (int)qRound(kGuestH * scale / dpr));
-    if (keypad_mode) {
+    if (!windowHandle() || !windowHandle()->isExposed()) {
         /*
-         * Pin the guest frame to the nominal guest area (scale x the
-         * 320x240 nominal in physical px). It must not stretch with
-         * the window: the fixed-size keypad frame (the QWERTY block)
-         * is wider than guest+side-columns at small scale factors, so
-         * the window is wider than the natural layout and the grid's
-         * column/row stretch would otherwise grow the guest frame and
-         * scale the image up (490x368 instead of 320x240 at 1x). The
-         * image is letterboxed to the widget in image_rect(), so a
-         * widget that exactly matches the nominal area draws it at
-         * the intended size; the surplus window space stays dark
-         * around the centered frame.
+         * Unmapped (the initial sizing at construction): there is
+         * no Wayland surface yet, so one commit of hints +
+         * geometry is fine — there are no stale hints to clamp
+         * against.
          */
-        guest->setFixedSize(glw, glh);
+        guest->set_pinned_size(area);
+        if (QLayout *lay = layout()) {
+            lay->activate();
+            setMaximumSize(minimumSize());
+            resize(minimumSize());
+        }
+        return;
     }
-    QSize target = guest_size(glw, glh);
-    if (target != size()) {
-        /*
-         * Arm the flag so the resizeEvent()s this produces are not
-         * read as user resizes (see deactivate_scale_lit()). The
-         * != size() guard matters: a resize() to the current size
-         * produces no resizeEvent, and a stale flag would then
-         * swallow the user's next manual resize.
-         */
-        pending_scale_resize = true;
-        pending_scale_target = target;
-        if (isMaximized() || isFullScreen()) {
+
+    /*
+     * Mapped: split the transition into two commits (see
+     * qt_flush_wayland_commit()). First probe the target window
+     * size: pinning the guest re-runs the layout synchronously,
+     * and on a pin-up the grown minimum makes Qt resize the
+     * window right there. Read the target, then UNDO the probe —
+     * no event loop has turned, so nothing was committed; the
+     * pending Wayland state is last-write-wins at commit time and
+     * the undo overwrites the probe's trace.
+     */
+    QSizePolicy old_policy = guest->sizePolicy();
+    QSize old_hint = guest->layout_size();
+    QSize cur = size();
+    QSize target = cur;
+    bool growing = false;
+    if (QLayout *lay = layout()) {
+        guest->set_pinned_size(area);
+        lay->activate();
+        target = minimumSize();
+        growing = target.width() > cur.width() ||
+                   target.height() > cur.height();
+        if (growing) {
             /*
-             * Un-maximize first, then resize after a short 100 ms
-             * delay: the compositor answers the un-maximize with a
-             * configure carrying the pre-maximize geometry, and it
-             * is processed *after* any configure emitted in the same
-             * event-loop pass, so a same-pass resize() — even one
-             * deferred by QTimer::singleShot(0) — gets clobbered by
-             * that restore configure (the window flashes to the
-             * factor size, then snaps back). 100 ms clears the
-             * un-maximize round trip. The pending flag keeps the
-             * restore event from deactivating the just-picked
-             * factor.
+             * Undo the probe: restore the guest's previous policy
+             * (the layout's minimum — and the window's — back at
+             * the old value) and the window back to its size.
              */
-            showNormal();
-            QTimer::singleShot(100, this, [this]() {
-                resize(pending_scale_target);
-            });
-        } else {
-            resize(target);
+            if (old_policy.horizontalPolicy() == QSizePolicy::Fixed) {
+                guest->set_pinned_size(old_hint);
+            } else {
+                guest->set_free_size(old_hint);
+            }
+            lay->activate();
+            resize(cur);
         }
     }
-}
 
-void QtDisplayWindow::deactivate_scale_lit()
-{
-    /*
-     * The window was resized outside apply_scale() (the user dragged
-     * a border, maximized, ...): the guest frame no longer matches
-     * the lit factor, so it is deactivated (QButtonGroup allows the
-     * group to end up with no checked button; the buttonToggled
-     * handler only acts on checking) until a factor is picked again
-     * — a factor click resizes the window back to the nominal size
-     * and lights up.
-     */
-    if (QAbstractButton *lit = scale_group->checkedButton()) {
-        bool before = lit->isChecked();
-        lit->setChecked(false);
+    if (growing) {
         /*
-         * The button's own repaint of the small check-state change is
-         * not reliably flushed by the main-loop pump; a full window
-         * repaint (which re-enters the window's paintEvent) always is.
+         * Commit 1 (hints only, window keeps its size): loosen the
+         * maximum. The guest is back at its previous policy, so a
+         * layout pass during the flush leaves the window's minimum
+         * (and its size) untouched.
          */
+        setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
         update();
-        if (getenv("QEMU_QT_DEBUG")) {
-            fprintf(stderr, "QEMU_QT: t=%.1f window %d resized to %dx%d "
-                    "by the user, deactivating %s: checked %d -> %d\n",
-                    (double)time(NULL), idx, width(), height(),
-                    lit->text().toUtf8().constData(), before,
-                    lit->isChecked());
+        qt_flush_wayland_commit();
+
+        /*
+         * Commit 2 (geometry): pin the guest at the target, sync
+         * the window's minimum, and resize the window to it — the
+         * growth is valid against the loosened maximum commit 1
+         * just settled.
+         */
+        guest->set_pinned_size(area);
+        if (QLayout *lay = layout()) {
+            lay->activate();
+            setMaximumSize(minimumSize());
+            resize(minimumSize());
+        }
+    } else {
+        /*
+         * Shrinking (or no size change): pin the guest at the
+         * target and sync the window's minimum down to it (still
+         * <= the current size, so the window keeps its size for
+         * commit 1, which then carries just the lowered minimum).
+         */
+        guest->set_pinned_size(area);
+        if (QLayout *lay = layout()) {
+            lay->activate();
+        }
+        update();
+        qt_flush_wayland_commit();
+
+        /*
+         * Commit 2 (geometry): re-pin the maximum and resize the
+         * window down to the target — valid against the lowered
+         * minimum.
+         */
+        if (layout()) {
+            setMaximumSize(minimumSize());
+            resize(minimumSize());
         }
     }
-}
-
-void QtDisplayWindow::layout_exit_btn()
-{
-    int inset = QtGuestFrame::kImageBorder + 4;
-    exit_btn->move(width() - exit_btn->width() - inset,
-                   height() - exit_btn->height() - inset);
 }
 
 void QtDisplayWindow::resizeEvent(QResizeEvent *e)
 {
     QWidget::resizeEvent(e);
-    if (keypad_mode) {
-        if (pending_scale_resize) {
-            /*
-             * A programmatic resize is in flight: an event belongs to
-             * it only when it lands on the target size; anything
-             * else (e.g. the restore geometry the compositor sends
-             * after the showNormal() of apply_scale()) must not
-             * deactivate the just-picked factor.
-             */
-            if (size() == pending_scale_target) {
-                pending_scale_resize = false;
-            }
-        } else {
-            deactivate_scale_lit();
-        }
-        if (getenv("QEMU_QT_DEBUG")) {
-            fprintf(stderr, "QEMU_QT: t=%.1f window %d resize to %dx%d: "
-                    "1x=%d 2x=%d 3x=%d 4x=%d (pending=%d)\n",
-                    (double)time(NULL), idx, width(), height(),
-                    scale_group->button(1)->isChecked(),
-                    scale_group->button(2)->isChecked(),
-                    scale_group->button(3)->isChecked(),
-                    scale_group->button(4)->isChecked(),
-                    pending_scale_resize);
-        }
-        return;  /* the grid layout keeps the keypad pieces in place */
-    }
-    guest->setGeometry(0, 0, width(), height());
-    layout_exit_btn();
+    /*
+     * Window resize events are ignored: the guest frame is
+     * pinned to the lit scale factor (fixed at the factor's
+     * nominal size — the window is not user-resizable while a
+     * factor is lit, apply_scale() pins its maximum to the
+     * layout minimum) or free (all factors deactivated — the
+     * MinimumExpanding size policy, sizeHint at the nominal 1x
+     * size, filling the cell; see set_free_size()), and both
+     * states are set by the scale buttons, not by resize
+     * events. The box layout keeps the keypad pieces in place
+     * (stretches around the D-pad, the top-shell buttons, and
+     * the keypad absorb any surplus).
+     */
 }
 
 void QtDisplayWindow::exit_test_click()
@@ -686,12 +756,8 @@ void QtDisplayWindow::exit_test_click()
      * would, so this exercises the whole chain: the Exit QEMU
      * key/button -> qt_bridge_shutdown() -> SHUTDOWN_CAUSE_HOST_UI.
      */
-    fprintf(stderr, "QEMU_QT: exit-test: clicking Exit QEMU %s\n",
-            keypad_mode ? "key" : "button");
-    QAbstractButton *btn =
-        keypad_mode ? static_cast<QAbstractButton *>(exit_key)
-                    : static_cast<QAbstractButton *>(exit_btn);
-    btn->click();
+    fprintf(stderr, "QEMU_QT: exit-test: clicking Exit QEMU key\n");
+    exit_key->click();
 }
 
 void QtDisplayWindow::paintEvent(QPaintEvent *ev)
@@ -777,10 +843,8 @@ QtDisplayWindow *QtGuiController::window_for(int idx, int w, int h)
     /* do not start with a window taller than the screen */
     if (QScreen *scr = QGuiApplication::primaryScreen()) {
         int avail = scr->availableGeometry().height();
-        if (idx == 0 && getenv("QEMU_QT_KEYPAD") != nullptr) {
-            /* the merged keypad frame (management row + key block) */
-            avail -= 224;
-        }
+        /* the merged keypad frame (management row + key block) */
+        avail -= 224;
         /*
          * The logical guest area at factor N is kGuestH * N / dpr
          * (physical monitor pixels = logical x dpr), so the largest
@@ -797,9 +861,8 @@ QtDisplayWindow *QtGuiController::window_for(int idx, int w, int h)
     }
     if (!win) {
         /*
-         * The window creates its own merged virtual keypad
-         * (QEMU_QT_KEYPAD, console 0) as child widgets
-         * (doc/qt-display.md).
+         * The window creates its own merged virtual keypad as
+         * child widgets (doc/qt-display.md).
          */
         win = new QtDisplayWindow(idx, eff);
         windows.insert(idx, win);
@@ -830,18 +893,6 @@ QtDisplayWindow *QtGuiController::window_for(int idx, int w, int h)
                 idx, win->width(), win->height(), eff);
     }
     return win;
-}
-
-void QtGuiController::set_scale(int s)
-{
-    /*
-     * Defined after QtDisplayWindow (its set_scale() would be an
-     * incomplete-type use inside the class body above).
-     */
-    scale = s < 1 ? 1 : s;
-    for (auto it = windows.begin(); it != windows.end(); ++it) {
-        (*it)->set_scale(scale);
-    }
 }
 
 void QtGuiController::selftest_timeout()

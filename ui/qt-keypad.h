@@ -4,7 +4,7 @@
  * The NP1500/NP1501 tablet is a clamshell: the screen (top shell)
  * sits above the physical matrix keypad (bottom shell). This file
  * renders the device's keys as child widgets of the display window —
- * QtDisplayWindow keeps them in a QGridLayout around the guest image
+ * QtDisplayWindow keeps them in a box layout around the guest image
  * (doc/qt-display.md, "Input path"):
  *
  *   - qt_keypad_top_keys(): the 4 keys right of the screen on the top
