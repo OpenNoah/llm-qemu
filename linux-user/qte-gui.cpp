@@ -57,6 +57,7 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -380,6 +381,29 @@ static void qte_schedule_internal_clicks()
     }
 }
 
+/* Signals on threads that are not vCPU threads: host_signal_handler()
+ * dereferences the thread_cpu/task-state thread locals, which are
+ * NULL here, so any guest-delivered host signal (e.g. SIGCHLD when a
+ * forked helper script exits) crashes the process.  Follow the qemu
+ * convention (util/qemu-thread-posix.c): block everything except the
+ * synchronous traps, in the creating thread around pthread_create so
+ * the new thread inherits the mask. */
+static void qte_thread_sigmask_begin(sigset_t *oldset)
+{
+    sigset_t set;
+
+    sigfillset(&set);
+    sigdelset(&set, SIGSEGV);
+    sigdelset(&set, SIGFPE);
+    sigdelset(&set, SIGILL);
+    pthread_sigmask(SIG_SETMASK, &set, oldset);
+}
+
+static void qte_thread_sigmask_end(const sigset_t *oldset)
+{
+    pthread_sigmask(SIG_SETMASK, oldset, NULL);
+}
+
 /* ------------------------------------------------------------------ */
 /* Built-in jz_ts FIFO feed daemon                                      */
 /* ------------------------------------------------------------------ */
@@ -675,7 +699,13 @@ static void qte_tsfeed_start(void)
 
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &attr, qte_tsfeed_thread, copy) != 0) {
+    sigset_t sigold;
+
+    qte_thread_sigmask_begin(&sigold);
+    int rc = pthread_create(&th, &attr, qte_tsfeed_thread, copy);
+
+    qte_thread_sigmask_end(&sigold);
+    if (rc != 0) {
         pthread_attr_destroy(&attr);
         free(copy);
         qte_tsfeed_log("thread creation failed\n");
@@ -750,7 +780,13 @@ extern "C" void qte_gui_start(const char *fb_path, int width, int height)
 
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &attr, qte_gui_thread, a) != 0) {
+    sigset_t sigold;
+
+    qte_thread_sigmask_begin(&sigold);
+    int rc = pthread_create(&th, &attr, qte_gui_thread, a);
+
+    qte_thread_sigmask_end(&sigold);
+    if (rc != 0) {
         pthread_attr_destroy(&attr);
         free(a);
         fprintf(stderr, "qemu: QTE GUI: thread creation failed\n");
