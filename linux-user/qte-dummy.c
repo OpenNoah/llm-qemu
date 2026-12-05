@@ -1066,7 +1066,15 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
                  * client resolves via QWidget::find()) address it. */
                 c->winid = window;
             } else {
+                /* nrects == 0 hides the window (popup menus close
+                 * this way, not via RegionDestroy): same winid
+                 * fallback as on destroy, or every later mouse event
+                 * would be stamped with the hidden window and
+                 * dropped by the client. */
                 qte_win_stack_remove(window);
+                if (c->winid == window && qte_nwins > 0) {
+                    c->winid = qte_wins[qte_nwins - 1].id;
+                }
             }
             /* The ack bit releases the client's waitForRegionAck() on
              * every region operation — hides included (the real server
@@ -1080,7 +1088,18 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
 
     case 5: /* RegionDestroy */
         if (simple_len >= 4) {
-            qte_win_stack_remove((int)QTE_GET32(simple));
+            int win = (int)QTE_GET32(simple);
+
+            qte_win_stack_remove(win);
+            /* Mouse events are stamped with the last registered
+             * window (the client dispatches them by it).  When that
+             * window closes - a popup menu closing, say - the stamp
+             * would name a dead window and the client would drop
+             * every subsequent event; fall back to the top of the
+             * remaining stack. */
+            if (c->winid == win && qte_nwins > 0) {
+                c->winid = qte_wins[qte_nwins - 1].id;
+            }
         }
         break;
 
