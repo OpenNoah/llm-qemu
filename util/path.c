@@ -14,7 +14,11 @@
 static char *base;
 static GHashTable *hash;
 static GHashTable *hash_create;
+static GHashTable *hash_readlink;
 static QemuMutex lock;
+
+/* Budget for symlink re-roots during one resolution; trips on loops. */
+#define PATH_SYMLINK_DEPTH 8
 
 void init_paths(const char *prefix)
 {
@@ -46,6 +50,7 @@ void init_paths(const char *prefix)
 
     hash = g_hash_table_new(g_str_hash, g_str_equal);
     hash_create = g_hash_table_new(g_str_hash, g_str_equal);
+    hash_readlink = g_hash_table_new(g_str_hash, g_str_equal);
     qemu_mutex_init(&lock);
 }
 
@@ -71,6 +76,134 @@ char *path_unprefix(const char *pathname)
     return g_strdup(pathname + baselen);
 }
 
+/* Resolve a guest pathname to the host path syscalls should use.
+ *
+ * Walks the components; at each symlink, decides how to follow its
+ * target:
+ *
+ *  - absolute target with a counterpart under the prefix (a *guest*
+ *    link, e.g. the rootfs's /opt/QtPalmtop/Settings -> /Settings):
+ *    re-root the target under the prefix and resolve it there.  Without
+ *    this the host kernel would resolve the absolute target against
+ *    the host root — the wrong file, or nowhere — and everything
+ *    "under" the link (e.g. the Settings config directory) would be
+ *    unreachable.
+ *  - absolute target with no counterpart under the prefix (*prefix
+ *    infrastructure* links, e.g. a scratch root whose top-level dirs
+ *    are symlinks into the host-side rootfs): use the host target
+ *    as-is; the host kernel resolves it correctly.
+ *  - relative target: join onto the link's directory; the kernel
+ *    resolves "."/".." and any further links.
+ *
+ * Returns a newly allocated host path (which may still not exist; the
+ * caller probes), or NULL if @name is not absolute, a readlink fails,
+ * or the symlink budget runs out (loops).
+ */
+static char *resolve_host_path(const char *name, int depth)
+{
+    char *cur;
+    const char *p;
+
+    if (!base || !name || name[0] != '/') {
+        return NULL;
+    }
+    cur = g_strdup(base);
+    p = name;
+
+    while (*p) {
+        const char *start;
+        size_t len;
+        char *comp, *cand;
+        struct stat st;
+
+        while (*p == '/') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        start = p;
+        while (*p && *p != '/') {
+            p++;
+        }
+        len = p - start;
+        comp = g_strndup(start, len);
+
+        cand = g_build_filename(cur, comp, NULL);
+        if (lstat(cand, &st) == 0 && S_ISLNK(st.st_mode)) {
+            char *tbuf = g_malloc(PATH_MAX);
+            ssize_t tlen = readlink(cand, tbuf, PATH_MAX - 1);
+
+            g_free(cand);
+            g_free(comp);
+            if (tlen < 0) {
+                g_free(tbuf);
+                g_free(cur);
+                return NULL;
+            }
+            tbuf[tlen] = '\0';
+
+            if (tbuf[0] == '/') {
+                char *probe = g_build_filename(base, tbuf, NULL);
+                struct stat tst;
+                bool guest_has = (lstat(probe, &tst) == 0);
+                char *sub = NULL;
+
+                g_free(probe);
+                if (guest_has && depth > 0) {
+                    sub = resolve_host_path(tbuf, depth - 1);
+                }
+                if (sub) {
+                    g_free(cur);
+                    cur = sub;
+                } else {
+                    /* Infrastructure target (or a guest target with
+                     * no counterpart under the prefix): use it as-is. */
+                    g_free(cur);
+                    cur = g_strdup(tbuf);
+                }
+                g_free(tbuf);
+            } else {
+                /* Relative target: join onto the link's directory. */
+                char *joined = g_build_filename(cur, tbuf, NULL);
+
+                g_free(tbuf);
+                g_free(cur);
+                cur = joined;
+            }
+            continue;
+        }
+
+        g_free(comp);
+        g_free(cur);
+        cur = cand;
+    }
+
+    return cur;
+}
+
+/* Nearest existing ancestor of the host path @anc (modified in place:
+ * components are stripped), stopping before @stop (which does not
+ * count as an ancestor).  Returns true if such an ancestor was found. */
+static bool path_ancestor_exists(char *anc, const char *stop)
+{
+    while (true) {
+        char *slash = strrchr(anc, '/');
+        struct stat st;
+
+        if (!slash || slash == anc) {
+            return false; /* reached "" or the stop component */
+        }
+        *slash = '\0';
+        if (g_strcmp0(anc, stop) == 0) {
+            return false;
+        }
+        if (lstat(anc, &st) == 0) {
+            return true;
+        }
+    }
+}
+
 /* Resolve a pathname that is being created (mkdir, open() with O_CREAT,
  * link(), symlink(), the new name of rename(), ...).  Unlike path(),
  * which only rewrites pathnames that already exist under the prefix,
@@ -79,6 +212,10 @@ char *path_unprefix(const char *pathname)
  * emulated root even though the pathname itself does not exist there
  * yet.  The root "/" does not count as an ancestor, so a partial
  * prefix never swallows creations that have no counterpart in it.
+ *
+ * The guest namespace is resolved first (see resolve_guest_path()),
+ * so creations under guest-absolute symlinks land at the re-rooted
+ * target instead of failing on the host.
  */
 const char *path_create(const char *name)
 {
@@ -96,37 +233,142 @@ const char *path_create(const char *name)
         ret = value ? value : name;
     } else {
         char *save = g_strdup(name);
-        char *full = g_build_filename(base, name, NULL);
-        struct stat fst;
-        /* lstat(): see path() — dangling-from-host symlinks still count. */
-        bool in_prefix = lstat(full, &fst) == 0;
+        /* Resolve symlinks in the guest namespace first (see
+         * resolve_host_path()), so creations under guest-absolute
+         * symlinks land at the re-rooted target. */
+        char *resolved = resolve_host_path(name, PATH_SYMLINK_DEPTH);
+        bool redirect = false;
+        char *target = NULL;
 
-        if (!in_prefix) {
-            /* Walk up the ancestor directories of @name, stopping
-             * before the root. */
-            char *anc = g_strdup(name);
-            char *slash;
-            while (!in_prefix &&
-                   (slash = strrchr(anc, '/')) != NULL && slash != anc) {
-                *slash = '\0';
-                char *dir = g_build_filename(base, anc, NULL);
-                struct stat dst;
-                in_prefix = lstat(dir, &dst) == 0;
-                g_free(dir);
+        if (resolved) {
+            struct stat fst;
+
+            if (lstat(resolved, &fst) == 0) {
+                /* The target exists: create/rewrite it there. */
+                redirect = true;
+                target = resolved;
+                resolved = NULL;
+            } else if (strncmp(resolved, base, strlen(base)) == 0) {
+                /* Under the prefix: the nearest existing ancestor
+                 * below the prefix root counts (the root itself does
+                 * not, so a partial prefix never swallows creations
+                 * that have no counterpart in it). */
+                char *anc = g_strdup(resolved);
+
+                redirect = path_ancestor_exists(anc, base);
+                g_free(anc);
+                if (redirect) {
+                    target = resolved;
+                }
+            } else {
+                /* Resolved outside the prefix (infrastructure link):
+                 * any existing host ancestor counts. */
+                char *anc = g_strdup(resolved);
+
+                redirect = path_ancestor_exists(anc, "/");
+                g_free(anc);
+                if (redirect) {
+                    target = resolved;
+                }
             }
-            g_free(anc);
+        }
+        if (!redirect && !resolved) {
+            /* Unresolvable (loop, or no prefix): legacy behaviour —
+             * probe the raw name. */
+            char *cand = g_build_filename(base, name, NULL);
+            struct stat fst;
+
+            if (lstat(cand, &fst) == 0) {
+                redirect = true;
+                target = cand;
+            } else {
+                g_free(cand);
+            }
         }
 
-        if (in_prefix) {
-            g_hash_table_insert(hash_create, save, full);
-            ret = full;
+        if (redirect) {
+            g_hash_table_insert(hash_create, save, target);
+            ret = target;
         } else {
-            g_free(full);
+            g_free(resolved);
             g_hash_table_insert(hash_create, save, NULL);
             ret = name;
         }
     }
 
+    qemu_mutex_unlock(&lock);
+    return ret;
+}
+
+/* Resolve a pathname for readlink(): parent components are resolved
+ * in the guest namespace, the final component is kept as-is so
+ * readlink() sees the symlink itself rather than its target. */
+const char *path_readlink(const char *name)
+{
+    gpointer key, value;
+    const char *ret;
+
+    if (!base || !name || name[0] != '/') {
+        return name;
+    }
+
+    qemu_mutex_lock(&lock);
+
+    if (g_hash_table_lookup_extended(hash_readlink, name, &key, &value)) {
+        ret = value ? value : name;
+        goto out;
+    }
+
+    {
+        const char *slash = strrchr(name, '/');
+        char *resolved = NULL;
+
+        if (slash && slash[1] != '\0') {
+            /* Has a final component to keep raw. */
+            char *parent = g_strndup(name, slash - name);
+
+            if (parent[0] == '\0') {
+                resolved = g_strdup(base);
+            } else {
+                resolved = resolve_host_path(parent,
+                                             PATH_SYMLINK_DEPTH);
+            }
+            g_free(parent);
+
+            if (resolved) {
+                const char *last = slash + 1;
+                char *cand = g_build_filename(resolved, last, NULL);
+                struct stat st;
+
+                if (lstat(cand, &st) == 0) {
+                    g_hash_table_insert(hash_readlink,
+                                        g_strdup(name), cand);
+                    ret = cand;
+                    g_free(resolved);
+                    goto out;
+                }
+                g_free(cand);
+            }
+        }
+        g_free(resolved);
+    }
+
+    /* Legacy: existence probe on the raw name. */
+    {
+        char *full = g_build_filename(base, name, NULL);
+        struct stat st;
+
+        if (lstat(full, &st) == 0) {
+            g_hash_table_insert(hash_readlink, g_strdup(name), full);
+            ret = full;
+        } else {
+            g_free(full);
+            g_hash_table_insert(hash_readlink, g_strdup(name), NULL);
+            ret = name;
+        }
+    }
+
+out:
     qemu_mutex_unlock(&lock);
     return ret;
 }
@@ -149,22 +391,46 @@ const char *path(const char *name)
         ret = value ? value : name;
     } else {
         char *save = g_strdup(name);
-        char *full = g_build_filename(base, name, NULL);
-
-        /* Look for the path; record the result, pass or fail.
-         * Use lstat() rather than access() so that symlinks count as
-         * existing under the prefix even when their target does not
-         * resolve from the host's point of view (target paths belong
-         * to the guest's namespace).
-         */
+        char *full = NULL;
         struct stat st;
-        if (lstat(full, &st) == 0) {
-            /* Exists.  */
+
+        /* Resolve symlinks in the guest namespace first (see
+         * resolve_host_path()): a guest-absolute symlink in the path
+         * must have its target re-rooted under the prefix, otherwise
+         * the host kernel would resolve it against the host root and
+         * the operation would land on the wrong file (or nowhere).
+         * Use lstat() rather than access() so that symlinks count as
+         * existing even when their target does not resolve from the
+         * host's point of view.  */
+        char *resolved = resolve_host_path(name, PATH_SYMLINK_DEPTH);
+
+        if (resolved) {
+            if (lstat(resolved, &st) == 0) {
+                full = resolved;
+                resolved = NULL;
+            } else {
+                g_free(resolved);
+            }
+        }
+
+        if (!full) {
+            /* Legacy probe on the raw name (lenient: keeps /proc,
+             * /dev, ... working from the host when the prefix lacks
+             * them, and handles links whose re-rooted target is
+             * missing under the prefix).  */
+            char *cand = g_build_filename(base, name, NULL);
+
+            if (lstat(cand, &st) == 0) {
+                full = cand;
+            } else {
+                g_free(cand);
+            }
+        }
+
+        if (full) {
             g_hash_table_insert(hash, save, full);
             ret = full;
         } else {
-            /* Does not exist.  */
-            g_free(full);
             g_hash_table_insert(hash, save, NULL);
             ret = name;
         }

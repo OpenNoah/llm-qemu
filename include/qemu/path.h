@@ -13,5 +13,10 @@ char *path_unprefix(const char *pathname);
  * under the prefix.
  */
 const char *path_create(const char *name);
+/* Resolve a pathname for readlink(): the parent components are
+ * resolved like path(), but the final component is kept as-is so
+ * readlink() sees the symlink itself (not its target).
+ */
+const char *path_readlink(const char *name);
 
 #endif

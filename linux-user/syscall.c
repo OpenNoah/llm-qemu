@@ -8947,7 +8947,7 @@ ssize_t do_guest_readlink(const char *pathname, char *buf, size_t bufsiz)
         /* We cannot NUL terminate the string. */
         memcpy(buf, exec_path, ret);
     } else {
-        ret = readlink(path(pathname), buf, bufsiz);
+        ret = readlink(path_readlink(pathname), buf, bufsiz);
     }
 
     return ret;
@@ -11063,7 +11063,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                 /* We cannot NUL terminate the string. */
                 memcpy(p2, exec_path, ret);
             } else {
-                ret = get_errno(readlinkat(arg1, path(p), p2, arg4));
+                ret = get_errno(readlinkat(arg1, path_readlink(p), p2,
+                                           arg4));
             }
             unlock_user(p2, arg3, ret);
             unlock_user(p, arg2, 0);
