@@ -755,6 +755,14 @@ static int qte_win_alloc(int idx, uint8_t (*out)[16], int cap)
                 tn = qte_sub_rect(tmp, tn, QTE_RECTS_PER_REGION,
                                   out[t], qte_wins[above].rects[s]);
             }
+            /* copy the subtracted set back: the caller paints from
+             * out[] (and publishes it), and leaving out[] at the
+             * pre-subtraction contents made every stacked window
+             * publish [requested, zeros...] instead of its
+             * allocation, so the client's clips never stacked
+             * (popups painted over each other and over the windows
+             * beneath). */
+            memcpy(out, tmp, (size_t)tn * 16);
             n = tn;
         }
     }
@@ -795,6 +803,15 @@ static void qte_win_recompute(void)
         memcpy(qte_wins[i].alloc, alloc, sizeof(qte_wins[i].alloc));
         qte_wins[i].nalloc = n;
         qte_wins[i].published = true;
+        if (qte_debug()) {
+            fprintf(stderr, "qemu: QTE dummy: alloc win %d n=%d:", qte_wins[i].id, n);
+            for (int r = 0; r < n; r++) {
+                fprintf(stderr, " (%d,%d,%d,%d)",
+                        (int)QTE_GET32(alloc[r]), (int)QTE_GET32(alloc[r] + 4),
+                        (int)QTE_GET32(alloc[r] + 8), (int)QTE_GET32(alloc[r] + 12));
+            }
+            fprintf(stderr, "\n");
+        }
         qte_region_register(qte_wins[i].id,
                             n > 0 ? (const uint8_t *)alloc : NULL, n);
         /* Non-ack RegionModified: the client only repaints (and
