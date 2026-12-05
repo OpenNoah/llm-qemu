@@ -2276,6 +2276,11 @@ static bool qte_fb_backing_ensure(void)
             if (gui && gui[0] && strcmp(gui, "0") != 0) {
                 qte_gui_start(qte_fb_backing, qte_fb_w, qte_fb_h);
             }
+            /* Scripted-input channel for headless verification: the
+             * injection socket feeds the same qte_input_* funnel the
+             * GUI window uses (and thus the jz_ts device in this
+             * mode). */
+            qte_sock_setup();
         }
         return true;
     }
