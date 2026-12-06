@@ -73,11 +73,17 @@ void qte_server_preexit(void);
 /* Create-on-demand for the SysV objects the absent QWS server would
  * have created.  Called when an attach-form lookup (shmget(key,0,0) /
  * semget(key,0,0)) failed with ENOENT.  qte_server_create_shm() makes
- * the 32 KiB shared segment, qte_server_create_sem() the display-lock
- * semaphore.  Return true if the object was created and the caller
- * should retry the lookup. */
+ * the shared RAM segment (QTE_SHARED_RAM_SIZE), qte_server_create_sem()
+ * the display-lock semaphore.  Return true if the object was created
+ * and the caller should retry the lookup. */
 bool qte_server_create_shm(key_t key);
 bool qte_server_create_sem(key_t key);
+/* Initialise the guest's shared pixmap-cache block (hash buckets -1,
+ * allocator nodes linked) in the just-attached segment at `base`, the
+ * address the guest client will use.  No-op for foreign, too-small or
+ * already-initialised segments.  Without it every QWS client spins
+ * forever in QSharedMemoryCache::findItem(). */
+void qte_shm_cache_init_at(void *base, int shmid);
 
 /* Framebuffer emulation for /dev/fb<digits> opens while
  * qte_server_active(): the device is backed by a regular file.

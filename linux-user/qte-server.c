@@ -1606,6 +1606,11 @@ static void qte_pump_input(struct qte_conn *c)
             qte_send_key(c, e.a, e.b, e.state, (uint32_t)e.d);
             qte_sock_broadcast("M %u %u %u %d", e.a, e.b, e.state, e.d);
         } else {
+            if (qte_debug()) {
+                fprintf(stderr, "qemu: QTE: pump mouse conn %d winid %d "
+                        "(%u,%u) state %x t %d\n", c->fd, c->winid,
+                        e.a, e.b, e.state, e.c);
+            }
             qte_send_mouse(c, e.a, e.b, e.state, e.c);
             qte_sock_broadcast("M %u %u %u %d", e.a, e.b, e.state, e.c);
         }
@@ -2101,7 +2106,11 @@ bool qte_server_create_shm(key_t key)
     }
     /* The real server creates the segment with qwsSharedRamSize and
      * 0600; a fresh segment is zero-filled, which is exactly what the
-     * server's memset() leaves behind. */
+     * server's memset() leaves behind.  The pixmap-cache block riding
+     * in it is initialised at attach time instead (see
+     * qte_shm_cache_init_at): the segment's creator here does not know
+     * the address the client will attach at, and the allocator nodes
+     * inside store absolute pointers. */
     int id = shmget(key, QTE_SHARED_RAM_SIZE, IPC_CREAT | 0600);
     if (id < 0) {
         return false;
@@ -2111,6 +2120,96 @@ bool qte_server_create_shm(key_t key)
             "qemu: QTE server: created shared memory segment (key %u)\n",
             (unsigned)key);
     return true;
+}
+
+/* Layout of the guest's shared pixmap cache (Qt/Embedded 2.3.10
+ * qpixmapcache.cpp): QSharedMemoryCacheData carries a 64-byte header
+ * (16 ints), then 1537 hash buckets, then the free-item list; the
+ * three allocator nodes (head/first/tail) follow the struct. */
+#define QTE_SM_OFFSETS_OFF    64
+#define QTE_SM_OFFSETS_N      1537
+#define QTE_SM_FREE_OFF       6212    /* 64 + 1537 * 4 */
+#define QTE_SM_FREE_N         101     /* MAX_SHM_FREE_ITEMS + 1 */
+#define QTE_SM_CACHE_DATA     6616    /* sizeof(QSharedMemoryCacheData) */
+#define QTE_SM_NODE           16      /* sizeof(QSMemNode) */
+#define QTE_SM_VERSION        100
+#define QTE_SM_NODE_SIG       0x0F00C0DE /* low 31 bits; bit 31 = freeFlag */
+
+/* The pixmap-cache hash table lives in a SysV segment keyed by
+ * ftok(qtePipeFilename(), 0xEEDDCCC2).  On the device the GuiServer
+ * process initialises it (version, every bucket -1, allocator nodes
+ * linked); QSharedMemoryCache::findItem() probes *while the bucket is
+ * not -1*, so a zero-filled block spins every client forever in
+ * pure userland (100% CPU, no syscalls, QWS socket left unread: all
+ * input dead).  In-process server mode has no GuiServer process and
+ * qte_server_create_shm() creates the segment zero-filled, so
+ * initialise it here - at the address the attaching client will use,
+ * because the allocator nodes store absolute pointers.  Segments a
+ * real qpe server initialises itself are left alone (version set). */
+void qte_shm_cache_init_at(void *base, int shmid)
+{
+    struct shmid_ds ds;
+    int *h, *offs, *nd;
+    char *head, *first, *tail;
+
+    if (!qte_server_enabled() || !base || shmid < 0) {
+        return;
+    }
+    if (shmctl(shmid, IPC_STAT, &ds) < 0) {
+        return;
+    }
+    /* Only the pixmap-cache segment, never another SysV segment (the
+     * region manager's is smaller and may be attached read-only):
+     * qte_server_create_shm() makes QTE_SHARED_RAM_SIZE, a real qpe
+     * server sizeof(QSharedMemoryData) = 1006664. */
+    if (ds.shm_segsz != QTE_SHARED_RAM_SIZE && ds.shm_segsz != 1006664) {
+        return;
+    }
+    h = (int *)base;
+    if (h[0] != 0) {
+        return; /* version set: initialised (by us or by qpe) */
+    }
+    h[0]  = QTE_SM_VERSION;
+    h[1]  = QTE_SM_CACHE_DATA + 2 * QTE_SM_NODE;      /* dataOffset */
+    h[2]  = (int)(ds.shm_segsz - (QTE_SM_CACHE_DATA + 3 * QTE_SM_NODE));
+    h[3]  = QTE_SM_OFFSETS_OFF;
+    h[4]  = QTE_SM_OFFSETS_N;
+    h[5]  = QTE_SM_FREE_OFF;
+    h[6]  = QTE_SM_FREE_N - 1;
+    h[7]  = 1200;   /* maxItems */
+    h[8]  = 0;      /* items */
+    h[9]  = 0;      /* freeItemCount */
+    memset(h + 10, 0, 6 * sizeof(int));  /* profiling counters */
+    offs = (int *)((char *)base + QTE_SM_OFFSETS_OFF);
+    for (int i = 0; i < QTE_SM_OFFSETS_N; i++) {
+        offs[i] = -1;
+    }
+    memset((char *)base + QTE_SM_FREE_OFF, 0, QTE_SM_FREE_N * sizeof(int));
+    head = (char *)base + QTE_SM_CACHE_DATA;
+    first = head + QTE_SM_NODE;
+    tail = (char *)base + ds.shm_segsz - QTE_SM_NODE;
+    /* Allocator nodes as QSharedMemoryManager's server branch builds
+     * them: head(free)->first, first->tail, tail(prev=first). */
+    nd = (int *)head;
+    nd[0] = QTE_SM_NODE_SIG | 0x80000000;
+    nd[1] = 0;
+    nd[2] = (int)(intptr_t)first;
+    nd[3] = (int)(intptr_t)first;
+    nd = (int *)first;
+    nd[0] = QTE_SM_NODE_SIG | 0x80000000;
+    nd[1] = (int)(intptr_t)head;
+    nd[2] = (int)(intptr_t)tail;
+    nd[3] = 0;
+    nd = (int *)tail;
+    nd[0] = QTE_SM_NODE_SIG;
+    nd[1] = (int)(intptr_t)first;
+    nd[2] = 0;
+    nd[3] = 0;
+    if (qte_debug()) {
+        fprintf(stderr, "qemu: QTE server: initialised pixmap cache "
+                "segment (shmid %d, %ld bytes at %p)\n", shmid,
+                (long)ds.shm_segsz, base);
+    }
 }
 
 bool qte_server_create_sem(key_t key)
