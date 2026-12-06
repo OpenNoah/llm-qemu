@@ -10292,6 +10292,65 @@ _syscall5(int, sys_move_mount, int, __from_dfd, const char *, __from_pathname,
  * of syscall results, can be performed.
  * All errnos that do_syscall() returns must be -TARGET_<errcode>.
  */
+/* ------------------------------------------------------------------ */
+/* LinuxThreads handshake-ack re-injection (workaround)                */
+/* ------------------------------------------------------------------ */
+
+/* glibc 2.3.6 LinuxThreads waits for its management-signal handshake
+ * in a sigsuspend retry loop at libpthread+0x8e28: the waiter clears
+ * a "handled" global (s2+96) and then loops { sigsuspend(); } until
+ * s1's signal handler has set it.  Under qemu the ack can be lost --
+ * the creating/exiting guest thread runs ahead of the waiter under
+ * TCG scheduling and the ack lands before the clear -- so the loop
+ * never ends and the guest event thread parks forever: the whole
+ * QtPalmtop stack stops responding after a couple of clicks.
+ * The ack is protocol-faithfully recoverable at loop entry: the
+ * expected signal number is *s1 (gpr[21]) and the flag lives at
+ * s2+96 (gpr[23]+96).  Queue that signal as pending for this thread
+ * and return EINTR from sigsuspend without blocking: on return to
+ * the guest loop the pending signal is delivered, libpthread's own
+ * handler runs and sets the flag, and the loop exits through the
+ * real mechanism.  Bounded per thread so a handler that never sets
+ * the flag cannot spin. */
+#define QTE_LTH_LOOP_RA 0x2b6f7e28u /* libpthread-0.10.so+0x8e28 */
+
+static int qte_lth_ack_reinject(CPUState *cs, CPUArchState *env)
+{
+    static __thread int injections = 0;
+    unsigned *g = env->active_tc.gpr;
+    abi_ulong want = 0;
+    void *pw;
+
+    if (!getenv("QTE_LTH_ACK") || injections >= 3) {
+        return 0;
+    }
+    if (g[31] != QTE_LTH_LOOP_RA) {
+        return 0;
+    }
+    /* o32 saves: s0..s7 = gpr[16..23], so s1 = gpr[17] (address of
+     * the expected-value global) and s2 = gpr[18] (the struct whose
+     * offset 96 holds the "handled" flag). */
+    pw = lock_user(VERIFY_READ, g[17], 4, 1);
+    if (!pw) {
+        return 0;
+    }
+    memcpy(&want, pw, 4);
+    unlock_user(pw, g[17], 0);
+    pw = lock_user(VERIFY_WRITE, g[18] + 96, 4, 1);
+    if (!pw) {
+        return 0;
+    }
+    memcpy(pw, &want, 4);
+    unlock_user(pw, g[18] + 96, 4);
+    injections++;
+    if (getenv("QTE_TRAP_DEBUG")) {
+        fprintf(stderr, "qemu: QTE: synthesized lost LinuxThreads "
+                "handshake ack %lu (tid %d)\n", (unsigned long)want,
+                (int)sys_gettid());
+    }
+    return 1;
+}
+
 static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                             abi_long arg2, abi_long arg3, abi_long arg4,
                             abi_long arg5, abi_long arg6, abi_long arg7,
@@ -10813,6 +10872,15 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
 #ifdef TARGET_NR_pause /* not on alpha */
     case TARGET_NR_pause:
+        /* Which guest code parked on pause()?  At syscall entry the
+         * leaf function's ra (gpr[31]) is still the return address
+         * into its caller: print it so a stuck event loop can be
+         * attributed without a guest debugger. */
+        if (getenv("QTE_TRAP_DEBUG")) {
+            fprintf(stderr, "qemu: QTE pause dbg: tid=%d pc=%08lx ra=%08x\n",
+                    (int)sys_gettid(), (unsigned long)cpu->cc->get_pc(cpu),
+                    (unsigned)cpu_env->active_tc.gpr[31]);
+        }
         if (!block_signals()) {
             sigsuspend(&get_task_state(cpu)->signal_mask);
         }
@@ -11392,6 +11460,16 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                 return ret;
             }
 #endif
+            if (qte_lth_ack_reinject(cpu, cpu_env)) {
+                return -TARGET_EINTR;
+            }
+            if (getenv("QTE_TRAP_DEBUG")) {
+                fprintf(stderr, "qemu: QTE sigsuspend dbg: tid=%d "
+                        "nr=%d pc=%08lx ra=%08x\n",
+                        (int)sys_gettid(), num,
+                        (unsigned long)cpu->cc->get_pc(cpu),
+                        (unsigned)cpu_env->active_tc.gpr[31]);
+            }
             ret = get_errno(safe_rt_sigsuspend(set, SIGSET_T_SIZE));
             finish_sigsuspend_mask(ret);
         }
@@ -11404,6 +11482,16 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             ret = process_sigsuspend_mask(&set, arg1, arg2);
             if (ret != 0) {
                 return ret;
+            }
+            if (qte_lth_ack_reinject(cpu, cpu_env)) {
+                return -TARGET_EINTR;
+            }
+            if (getenv("QTE_TRAP_DEBUG")) {
+                fprintf(stderr, "qemu: QTE sigsuspend dbg: tid=%d "
+                        "nr=%d pc=%08lx ra=%08x\n",
+                        (int)sys_gettid(), num,
+                        (unsigned long)cpu->cc->get_pc(cpu),
+                        (unsigned)cpu_env->active_tc.gpr[31]);
             }
             ret = get_errno(safe_rt_sigsuspend(set, SIGSET_T_SIZE));
             finish_sigsuspend_mask(ret);
@@ -12093,6 +12181,17 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                     return -TARGET_EFAULT;
             } else {
                 pvalue = NULL;
+            }
+            if (getenv("QTE_TRAP_DEBUG") && pvalue) {
+                fprintf(stderr, "qemu: QTE setitimer dbg: tid=%d "
+                        "which=%d interval=%ld.%06ld value=%ld.%06ld "
+                        "ra=%08x\n",
+                        (int)sys_gettid(), (int)arg1,
+                        (long)pvalue->it_interval.tv_sec,
+                        (long)pvalue->it_interval.tv_usec,
+                        (long)pvalue->it_value.tv_sec,
+                        (long)pvalue->it_value.tv_usec,
+                        (unsigned)cpu_env->active_tc.gpr[31]);
             }
             ret = get_errno(setitimer(arg1, pvalue, &ovalue));
             if (!is_error(ret) && arg3) {
