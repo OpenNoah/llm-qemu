@@ -1,14 +1,14 @@
 /* Host-side Qt GUI for the emulated Qt/Embedded framebuffer.
  *
  * The guest application draws into the framebuffer backing file the
- * dummy server maintains (see qte-dummy.c).  This GUI shows that file
+ * server maintains (see qte-server.c).  This GUI shows that file
  * in a window and forwards mouse and keyboard input back to the guest
  * over the QWS connection, so the emulated screen is interactive.
  *
  * It runs in its own thread with its own QApplication event loop: the
  * emulator's main thread runs the guest cpu_loop() and must not be
  * interrupted to pump Qt events.  Input is handed to the QWS serving
- * thread through qte_input_key()/qte_input_mouse() (qte-dummy.c),
+ * thread through qte_input_key()/qte_input_mouse() (qte-server.c),
  * which owns every write to the client socket.
  *
  * Wire/semantic knowledge comes from the Qt/Embedded 2.3.10 sources:
@@ -31,7 +31,7 @@
  * ControlButton 0x0010, AltButton 0x0020, Keypad 0x4000).
  *
  * Enable with QEMU_QTE_GUI=1 (the window only appears for runs that
- * actually stand up the dummy QWS server).  QEMU_QTE_GUI_SCALE
+ * actually stand up the QWS server).  QEMU_QTE_GUI_SCALE
  * selects the pixel scale factor (default 2).  The same process also
  * hosts the jz_ts FIFO feed daemon (see below), which replaces the
  * former standalone ts-feed.py.
@@ -65,7 +65,7 @@
 #include <unistd.h>
 
 extern "C" {
-#include "qte-dummy.h"
+#include "qte-server.h"
 }
 
 /* Qt2 ButtonState / modifier bits (qnamespace.h ButtonState). */
@@ -188,7 +188,7 @@ FbView::FbView(const char *fb_path, int width, int height, int scale_)
 {
     fd = open(fb_path, O_RDONLY | O_CLOEXEC);
     /* Resizable on purpose: dragging the window resizes the emulated
-     * framebuffer (resizeEvent() -> qte_dummy_fb_resize()).  The guest
+     * framebuffer (resizeEvent() -> qte_server_fb_resize()).  The guest
      * app was not designed for a changing screen, so expect glitches. */
     setMinimumSize(80 * scale_, 60 * scale_);
     resize(width * scale_, height * scale_);
@@ -203,12 +203,12 @@ FbView::FbView(const char *fb_path, int width, int height, int scale_)
                  QImage::Format_ARGB32);
 }
 
-/* Adopt the current emulated geometry (the dummy server owns it). */
+/* Adopt the current emulated geometry (the server owns it). */
 void FbView::sync_geometry()
 {
     int gw, gh, gl;
 
-    if (!qte_dummy_fb_geometry(&gw, &gh, &gl)) {
+    if (!qte_server_fb_geometry(&gw, &gh, &gl)) {
         return;
     }
     w = gw;
@@ -223,7 +223,7 @@ void FbView::sync_geometry()
 void FbView::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
-    qte_dummy_fb_resize(qMax(64, event->size().width() / scale),
+    qte_server_fb_resize(qMax(64, event->size().width() / scale),
                         qMax(48, event->size().height() / scale));
     sync_geometry();
     update();

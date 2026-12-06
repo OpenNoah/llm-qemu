@@ -14,7 +14,7 @@ linux_user_ss.add(files(
   'linuxload.c',
   'main.c',
   'mmap.c',
-  'qte-dummy.c',
+  'qte-server.c',
   'signal.c',
   'strace.c',
   'syscall.c',
@@ -30,7 +30,7 @@ linux_user_ss.add(libdw)
 # named by PKG_CONFIG_PATH at configure time, e.g.:
 #   PKG_CONFIG_PATH=/opt/Qt/6.12.1/gcc_64/lib/pkgconfig ninja -C build ...
 # Without Qt the qte_gui_* hooks fall back to weak no-ops in
-# qte-dummy.c, so the facility stays optional.
+# qte-server.c, so the facility stays optional.
 #
 # Flags are taken straight from pkg-config rather than
 # dependency('Qt6...'): meson's Qt/pkg-config lookup caches and

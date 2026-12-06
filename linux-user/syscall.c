@@ -23,7 +23,7 @@
 #include "qemu/memfd.h"
 #include "qemu/queue.h"
 #include "qemu/plugin.h"
-#include "qte-dummy.h"
+#include "qte-server.h"
 #include "tcg/startup.h"
 #include "target_mman.h"
 #include "exec/page-protection.h"
@@ -3397,7 +3397,7 @@ static abi_long do_connect(int sockfd, abi_ulong target_addr,
         if (pathlen && qte_socket_path(un->sun_path, pathlen)) {
             /* QTE_QWS_MODE=off: the guest's real QWS server (qpe
              * -qws) bound the socket under the emulated root; try
-             * that path first.  In dummy mode the resolved path is
+             * that path first.  In server mode the resolved path is
              * the marker file (connect fails with ENOTSOCK) and we
              * fall through to the takeover below. */
             const char *resolved = path_create(un->sun_path);
@@ -3422,7 +3422,7 @@ static abi_long do_connect(int sockfd, abi_ulong target_addr,
     ret = get_errno(safe_connect(sockfd, addr, addrlen));
 
     /* Qt/Embedded socket with no server reachable: hand the
-     * connection to the in-process dummy QWS server instead of
+     * connection to the in-process QWS server instead of
      * failing the client. */
     if (ret != 0 && ((struct sockaddr *)addr)->sa_family == AF_UNIX) {
         const struct sockaddr_un *un = (const struct sockaddr_un *)addr;
@@ -3431,7 +3431,7 @@ static abi_long do_connect(int sockfd, abi_ulong target_addr,
                        ? addrlen - off : 0;
 
         if (pathlen && qte_socket_path(un->sun_path, pathlen) &&
-            qte_dummy_takeover_connect(sockfd, un->sun_path,
+            qte_server_takeover_connect(sockfd, un->sun_path,
                                        pathlen) == 0) {
             return 0;
         }
@@ -4732,12 +4732,12 @@ static abi_long do_ipc(CPUArchState *cpu_env,
 
     case IPCOP_semget:
         ret = get_errno(semget(first, second, third));
-        /* QTE dummy server: the display-lock semaphore the absent
+        /* QTE server server: the display-lock semaphore the absent
          * QWS server would have created (QLock: attach-form lookup).
          * Note: mips glibc routes SysV IPC through ipc(), so this is
          * the live path for Qt2 clients. */
         if (ret == -TARGET_ENOENT && second == 0 && third == 0 &&
-            qte_dummy_create_sem(first)) {
+            qte_server_create_sem(first)) {
             ret = get_errno(semget(first, second, third));
         }
         break;
@@ -4811,10 +4811,10 @@ static abi_long do_ipc(CPUArchState *cpu_env,
     case IPCOP_shmget:
 	/* IPC_* flag values are the same on all linux platforms */
 	ret = get_errno(shmget(first, second, third));
-        /* QTE dummy server: the shared ram segment the absent QWS
+        /* QTE server server: the shared ram segment the absent QWS
          * server would have created (client: attach-form lookup). */
         if (ret == -TARGET_ENOENT && second == 0 && third == 0 &&
-            qte_dummy_create_shm(first)) {
+            qte_server_create_shm(first)) {
             ret = get_errno(shmget(first, second, third));
         }
 	break;
@@ -5820,8 +5820,8 @@ static abi_long do_ioctl(int fd, int cmd, abi_long arg)
 
     /* Emulated QWS framebuffer: answer the fb ioctls here instead of
      * passing them to a device that is not there. */
-    if (qte_dummy_fb_is(fd)) {
-        size_t bufsize = qte_dummy_fb_ioctl_bufsize(cmd);
+    if (qte_server_fb_is(fd)) {
+        size_t bufsize = qte_server_fb_ioctl_bufsize(cmd);
 
         if (bufsize > 0) {
             void *fbbuf = lock_user(VERIFY_WRITE, arg, bufsize, 1);
@@ -5829,7 +5829,7 @@ static abi_long do_ioctl(int fd, int cmd, abi_long arg)
             if (!fbbuf) {
                 return -TARGET_EFAULT;
             }
-            qte_dummy_fb_ioctl(cmd, fbbuf);
+            qte_server_fb_ioctl(cmd, fbbuf);
             unlock_user(fbbuf, arg, 0);
         }
         return 0;
@@ -9224,11 +9224,11 @@ int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
         return fd;
     }
 
-    /* Emulated QWS framebuffer: while a Qt/Embedded dummy server is
+    /* Emulated QWS framebuffer: while a Qt/Embedded server is
      * active, back /dev/fb<digits> with a regular file so the
      * client's mmap-based drawing lands somewhere real. */
-    if (qte_dummy_active() && qte_fb_path(pathname)) {
-        fd = qte_dummy_fb_open(flags, mode);
+    if (qte_server_active() && qte_fb_path(pathname)) {
+        fd = qte_server_fb_open(flags, mode);
         if (fd >= 0) {
             return fd;
         }
@@ -9236,7 +9236,7 @@ int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
 
     /* Emulated OSS audio: /dev/dsp<digits> becomes a silent sink so
      * the guest's media libraries initialize audio without failing
-     * their device probes (see qte_dsp_* in qte-dummy.c). */
+     * their device probes (see qte_dsp_* in qte-server.c). */
     if (qte_dsp_path(pathname)) {
         fd = qte_dsp_open(flags, mode);
         if (fd >= 0) {
@@ -12352,13 +12352,13 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #ifdef TARGET_NR_semget
     case TARGET_NR_semget: {
         abi_long r = get_errno(semget(arg1, arg2, arg3));
-        /* QTE dummy server: the display-lock semaphore the absent
+        /* QTE server server: the display-lock semaphore the absent
          * QWS server would have created (QLock: attach-form lookup).
          * (mips glibc uses the ipc() multiplexer instead — see
          * do_ipc(); this covers targets/paths using the direct
          * syscall.) */
         if (r == -TARGET_ENOENT && arg2 == 0 && arg3 == 0 &&
-            qte_dummy_create_sem(arg1)) {
+            qte_server_create_sem(arg1)) {
             r = get_errno(semget(arg1, arg2, arg3));
         }
         return r;
@@ -12399,10 +12399,10 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #ifdef TARGET_NR_shmget
     case TARGET_NR_shmget: {
         abi_long r = get_errno(shmget(arg1, arg2, arg3));
-        /* QTE dummy server: the shared ram segment the absent QWS
+        /* QTE server server: the shared ram segment the absent QWS
          * server would have created (client: attach-form lookup). */
         if (r == -TARGET_ENOENT && arg2 == 0 && arg3 == 0 &&
-            qte_dummy_create_shm(arg1)) {
+            qte_server_create_shm(arg1)) {
             r = get_errno(shmget(arg1, arg2, arg3));
         }
         return r;

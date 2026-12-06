@@ -22,7 +22,7 @@
 #include "qemu.h"
 #include "user-internals.h"
 #include "qemu/plugin.h"
-#include "qte-dummy.h"
+#include "qte-server.h"
 
 #ifdef CONFIG_GCOV
 extern void __gcov_dump(void);
@@ -36,8 +36,8 @@ void preexit_cleanup(CPUArchState *env, int code)
         gdb_exit(code);
         qemu_plugin_user_exit();
         perf_exit();
-        /* Release the Qt/Embedded dummy server's host resources:
+        /* Release the Qt/Embedded server's host resources:
          * guest exit bypasses the host's atexit() (the exit_group
          * syscall is passed through), so hook it here instead. */
-        qte_dummy_preexit();
+        qte_server_preexit();
 }

@@ -1,6 +1,6 @@
-/* Qt/Embedded (Qt2) dummy QWS server and framebuffer emulation.
+/* Qt/Embedded (Qt2) QWS server and framebuffer emulation.
  *
- * See qte-dummy.h for the overview.  The protocol knowledge encoded
+ * See qte-server.h for the overview.  The protocol knowledge encoded
  * here comes from the Qt/Embedded 2.3.10 sources:
  *
  *   src/kernel/qwssocket_qws.cpp    QWSSocket/QWSServerSocket
@@ -30,7 +30,7 @@
 #include "qemu/path.h"
 #include "qemu/thread.h"
 #include "qemu/error-report.h"
-#include "qte-dummy.h"
+#include "qte-server.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -58,7 +58,7 @@ static void qte_sock_broadcast(const char *fmt, ...)
 /* Constants                                                           */
 /* ------------------------------------------------------------------ */
 
-/* The dummy display: 320x240 at 32 bpp ARGB (0xAARRGGBB), matching
+/* The server display: 320x240 at 32 bpp ARGB (0xAARRGGBB), matching
  * the real device's framebuffer format.  Qt2's 16 bpp drawing paths
  * are unusable: usePen()/useBrush() store the raw QRgb and the depth-16
  * writers truncate it ((ushort*)l)[x] = pixel & 0xffff, i.e. (G<<8)|B
@@ -67,7 +67,7 @@ static void qte_sock_broadcast(const char *fmt, ...)
 #define QTE_FB_BPP        32
 /* Default geometry.  The active geometry is mutable at run time: the
  * host Qt GUI window is resizable and reports new sizes through
- * qte_dummy_fb_resize().  The backing file only ever grows (the
+ * qte_server_fb_resize().  The backing file only ever grows (the
  * guest's existing mmap of the older geometry must stay valid), while
  * the geometry, the ioctl answers and the MaxWindowRect notifications
  * follow the new size. */
@@ -319,7 +319,7 @@ typedef struct {
 static QemuMutex qte_mutex;
 static pthread_once_t qte_lock_once = PTHREAD_ONCE_INIT;
 
-static bool qte_active;            /* a dummy connection was taken over */
+static bool qte_active;            /* a server connection was taken over */
 static int qte_next_obj_id = QTE_FIRST_OBJECT_ID;
 
 /* Framebuffer emulation backing file (host path), created on demand.
@@ -339,7 +339,7 @@ static char *qte_marker_guest;  /* the guest path it was made for */
 static bool qte_marker_created;
 static void *qte_region_data;
 
-/* SysV objects created on demand, cleaned up by qte_dummy_preexit(). */
+/* SysV objects created on demand, cleaned up by qte_server_preexit(). */
 #define QTE_MAX_SYSV_TRACKED 16
 struct qte_sysv_tracked {
     key_t key;
@@ -350,14 +350,14 @@ static struct qte_sysv_tracked qte_sysv[QTE_MAX_SYSV_TRACKED];
 static int qte_sysv_count;
 static bool qte_atexit_done;
 
-static void qte_dummy_lock_init(void)
+static void qte_server_lock_init(void)
 {
     qemu_mutex_init(&qte_mutex);
 }
 
 static inline void qte_lock(void)
 {
-    pthread_once(&qte_lock_once, qte_dummy_lock_init);
+    pthread_once(&qte_lock_once, qte_server_lock_init);
     qemu_mutex_lock(&qte_mutex);
 }
 
@@ -380,12 +380,12 @@ static bool qte_qws_mode_off(void)
     return m != NULL && strcmp(m, "off") == 0;
 }
 
-static bool qte_dummy_enabled(void)
+static bool qte_server_enabled(void)
 {
     static int state = -1; /* benign race: idempotent computation */
 
     if (state < 0) {
-        const char *env = getenv("QEMU_QTE_DUMMY_SERVER");
+        const char *env = getenv("QEMU_QTE_SERVER");
         state = !(env && env[0] == '0' && env[1] == '\0');
     }
     return state;
@@ -403,7 +403,7 @@ static bool qte_debug(void)
     return state;
 }
 
-bool qte_dummy_active(void)
+bool qte_server_active(void)
 {
     return qte_active || qte_qws_mode_off();
 }
@@ -559,7 +559,7 @@ static bool qte_send_frame(int fd, uint32_t type, const void *simple,
     uint8_t hdr[8];
 
     if (qte_debug()) {
-        fprintf(stderr, "qemu: QTE dummy >> evt %u (simple %d, raw %d)\n",
+        fprintf(stderr, "qemu: QTE server >> evt %u (simple %d, raw %d)\n",
                 type, simple_len, raw_len < 0 ? 0 : raw_len);
     }
     QTE_PUT32(hdr, type);
@@ -825,14 +825,14 @@ static void qte_win_recompute(void)
         qte_wins[i].nalloc = n;
         qte_wins[i].published = true;
         if (qte_debug()) {
-            fprintf(stderr, "qemu: QTE dummy: alloc win %d n=%d:", qte_wins[i].id, n);
+            fprintf(stderr, "qemu: QTE server: alloc win %d n=%d:", qte_wins[i].id, n);
             for (int r = 0; r < n; r++) {
                 fprintf(stderr, " (%d,%d,%d,%d)",
                         (int)QTE_GET32(alloc[r]), (int)QTE_GET32(alloc[r] + 4),
                         (int)QTE_GET32(alloc[r] + 8), (int)QTE_GET32(alloc[r] + 12));
             }
             fprintf(stderr, "\n");
-            fprintf(stderr, "qemu: QTE dummy:   stack:");
+            fprintf(stderr, "qemu: QTE server:   stack:");
             for (int w = 0; w < qte_nwins; w++) {
                 fprintf(stderr, " [%d n=%d", qte_wins[w].id, qte_wins[w].nrects);
                 for (int r = 0; r < qte_wins[w].nrects; r++) {
@@ -1004,7 +1004,7 @@ static void qte_region_register(int id, const uint8_t *rects, int nrects)
 
     if (qte_debug()) {
         fprintf(stderr,
-                "qemu: QTE dummy: region slot %d: window %d, %d rects "
+                "qemu: QTE server: region slot %d: window %d, %d rects "
                 "(rev %d, off %d)\n", slot, id, nrects, revision, rect_off);
     }
 }
@@ -1022,7 +1022,7 @@ static void qte_send_focus(struct qte_conn *c, int window, bool get)
 }
 
 /* QWSPropertyReplyEvent {window, property, len}; len -1 means "no
- * such property", which is what an empty dummy server knows.  Clients
+ * such property", which is what an empty server knows.  Clients
  * spin in QWSDisplay::getProperty() until a reply arrives. */
 static void qte_send_property_reply(struct qte_conn *c, int property)
 {
@@ -1085,14 +1085,14 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
                                const uint8_t *raw, int raw_len)
 {
     if (qte_debug()) {
-        fprintf(stderr, "qemu: QTE dummy << cmd %u (raw %d",
+        fprintf(stderr, "qemu: QTE server << cmd %u (raw %d",
                 type, raw_len);
         if (simple_len >= 4 && simple) {
             fprintf(stderr, ", simple[0]=%u", QTE_GET32(simple));
         }
         fprintf(stderr, ")\n");
         if (raw_len > 0) {
-            fprintf(stderr, "qemu: QTE dummy << raw:");
+            fprintf(stderr, "qemu: QTE server << raw:");
             for (int i = 0; i < raw_len && i < 32; i++) {
                 fprintf(stderr, " %02x", raw[i]);
             }
@@ -1236,7 +1236,7 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
                 name[0] = '\0';
             }
             fprintf(stderr,
-                    "qemu: QTE dummy server: client '%s' identified "
+                    "qemu: QTE server: client '%s' identified "
                     "(cid %d)\n", name, c->cid);
         }
         break;
@@ -1274,7 +1274,7 @@ struct qte_input_evt {
 static struct qte_input_evt qte_input_q[QTE_INPUT_QUEUE];
 static unsigned qte_input_head, qte_input_tail;
 
-/* QTE_QWS_MODE=off: the host GUI's mouse events have no dummy server
+/* QTE_QWS_MODE=off: the host GUI's mouse events have no server
  * thread to consume them, so route them into the emulated /dev/jz_ts
  * device instead: the guest's TPanel mouse handler reads struct
  * ts_event (jz_ts.h: {u16 status, x, y, pressure, pad}; status
@@ -1540,7 +1540,7 @@ static void qte_sock_setup(void)
     qte_sock_listen_fd = fd;
     qemu_thread_create(&th, "qte-sock", qte_sock_accept_loop, NULL,
                        QEMU_THREAD_DETACHED);
-    fprintf(stderr, "qemu: QTE dummy: input socket '%s'\n", path);
+    fprintf(stderr, "qemu: QTE server: input socket '%s'\n", path);
 }
 
 /* QWSKeyEvent::SimpleData {window, unicode, keycode, modifiers,
@@ -1683,7 +1683,7 @@ static void qte_command_loop(struct qte_conn *c)
     }
 }
 
-static void *qte_dummy_serve(void *opaque)
+static void *qte_server_serve(void *opaque)
 {
     struct qte_conn *c = opaque;
 
@@ -1703,7 +1703,7 @@ static void *qte_dummy_serve(void *opaque)
     return NULL;
 }
 
-static void qte_dummy_install_signal_handlers(void);
+static void qte_server_install_signal_handlers(void);
 
 /* A guest fork() is a real fork() of the qemu process: the child
  * inherits this module's state (SysV tracking list, backing-file
@@ -1717,12 +1717,12 @@ static void qte_dummy_install_signal_handlers(void);
  * ownership of the host objects. */
 static bool qte_cleanup_forbidden;
 
-static void qte_dummy_atfork_child(void)
+static void qte_server_atfork_child(void)
 {
     qte_cleanup_forbidden = true;
 }
 
-static void qte_dummy_install_atfork(void)
+static void qte_server_install_atfork(void)
 {
     static bool installed;
 
@@ -1730,10 +1730,10 @@ static void qte_dummy_install_atfork(void)
         return;
     }
     installed = true;
-    pthread_atfork(NULL, NULL, qte_dummy_atfork_child);
+    pthread_atfork(NULL, NULL, qte_server_atfork_child);
 }
 
-int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
+int qte_server_takeover_connect(int sockfd, const char *sun_path,
                                size_t pathlen)
 {
     struct qte_conn *c;
@@ -1744,7 +1744,7 @@ int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
     QemuThread thread;
     int sv[2];
 
-    if (!qte_dummy_enabled()) {
+    if (!qte_server_enabled()) {
         return -1;
     }
     qte_fb_geo_init();
@@ -1780,15 +1780,15 @@ int qte_dummy_takeover_connect(int sockfd, const char *sun_path,
     qte_active = true;
     qte_unlock();
 
-    qte_dummy_install_signal_handlers();
-    qte_dummy_install_atfork();
+    qte_server_install_signal_handlers();
+    qte_server_install_atfork();
     qte_sock_setup();
 
-    qemu_thread_create(&thread, "qte-dummy", qte_dummy_serve, c,
+    qemu_thread_create(&thread, "qte-server", qte_server_serve, c,
                        QEMU_THREAD_DETACHED);
 
     fprintf(stderr,
-            "qemu: QTE dummy server: took over connect to '%s' (%s)\n",
+            "qemu: QTE server: took over connect to '%s' (%s)\n",
             sun_path, is_qte ? "QWS" : "sound");
     return 0;
 }
@@ -1815,7 +1815,7 @@ static void qte_dump_backing(const char *dest)
     out = open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out < 0) {
         fprintf(stderr,
-                "qemu: QTE dummy: cannot open framebuffer dump '%s': %s\n",
+                "qemu: QTE server: cannot open framebuffer dump '%s': %s\n",
                 dest, strerror(errno));
         goto out;
     }
@@ -1850,7 +1850,7 @@ static void qte_dump_backing(const char *dest)
             break;
         }
     }
-    fprintf(stderr, "qemu: QTE dummy: framebuffer dumped to '%s'\n", dest);
+    fprintf(stderr, "qemu: QTE server: framebuffer dumped to '%s'\n", dest);
 
 out:
     g_free(buf);
@@ -1860,7 +1860,7 @@ out:
     close(src);
 }
 
-static void qte_dummy_cleanup(void)
+static void qte_server_cleanup(void)
 {
     static bool done;
 
@@ -1900,7 +1900,7 @@ static void qte_dummy_cleanup(void)
             }
         }
         if (qte_fb_lock_fd < 0 || !qte_qws_mode_off()) {
-            /* Private (dummy-mode) backings are always removed; a
+            /* Private (server-mode) backings are always removed; a
              * shared backing only by its display owner, so live
              * attachers keep their mapping and the next run starts
              * from a clean file. */
@@ -1918,22 +1918,22 @@ static void qte_dummy_cleanup(void)
     }
 }
 
-void qte_dummy_preexit(void)
+void qte_server_preexit(void)
 {
-    qte_dummy_cleanup();
+    qte_server_cleanup();
 }
 
 /* Die quietly on SIGTERM/SIGINT (e.g. `timeout`): release the host
  * resources first, then re-raise so the process exits with the
  * expected signal status.  SA_RESETHAND puts the default disposition
  * back before the raise. */
-static void qte_dummy_signal_handler(int sig)
+static void qte_server_signal_handler(int sig)
 {
-    qte_dummy_cleanup();
+    qte_server_cleanup();
     raise(sig);
 }
 
-static void qte_dummy_install_signal_handlers(void)
+static void qte_server_install_signal_handlers(void)
 {
     static bool installed;
     struct sigaction sa;
@@ -1944,7 +1944,7 @@ static void qte_dummy_install_signal_handlers(void)
     installed = true;
 
     sigemptyset(&sa.sa_mask);
-    sa.sa_handler = qte_dummy_signal_handler;
+    sa.sa_handler = qte_server_signal_handler;
     sa.sa_flags = SA_RESETHAND;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
@@ -1955,7 +1955,7 @@ static void qte_track_sysv(key_t key, int id, bool sem)
     qte_lock();
     if (!qte_atexit_done) {
         qte_atexit_done = true;
-        atexit(qte_dummy_preexit);
+        atexit(qte_server_preexit);
     }
     if (qte_sysv_count < QTE_MAX_SYSV_TRACKED) {
         qte_sysv[qte_sysv_count].key = key;
@@ -2018,10 +2018,10 @@ static void qte_precreate_sysv(uint64_t ino, uint64_t dev)
 
 /* Ensure the marker file for a QTE socket path exists and return the
  * path stat-family callers should use; for every other name this is
- * just the normal path() redirection.  See qte-dummy.h. */
+ * just the normal path() redirection.  See qte-server.h. */
 const char *qte_stat_resolve(const char *pathname)
 {
-    if (!qte_dummy_enabled() || !pathname || pathname[0] != '/') {
+    if (!qte_server_enabled() || !pathname || pathname[0] != '/') {
         return path(pathname);
     }
     if (!qte_is_qte_pipe(pathname, strlen(pathname))) {
@@ -2087,14 +2087,14 @@ const char *qte_stat_resolve(const char *pathname)
     qte_marker_guest = g_strdup(pathname);
     qte_unlock();
 
-    fprintf(stderr, "qemu: QTE dummy: socket marker '%s' in place\n",
+    fprintf(stderr, "qemu: QTE server: socket marker '%s' in place\n",
             resolved);
     return qte_marker_path;
 }
 
-bool qte_dummy_create_shm(key_t key)
+bool qte_server_create_shm(key_t key)
 {
-    if (!qte_active || !qte_dummy_enabled()) {
+    if (!qte_active || !qte_server_enabled()) {
         return false;
     }
     /* The real server creates the segment with qwsSharedRamSize and
@@ -2106,14 +2106,14 @@ bool qte_dummy_create_shm(key_t key)
     }
     qte_track_sysv(key, id, false);
     fprintf(stderr,
-            "qemu: QTE dummy: created shared memory segment (key %u)\n",
+            "qemu: QTE server: created shared memory segment (key %u)\n",
             (unsigned)key);
     return true;
 }
 
-bool qte_dummy_create_sem(key_t key)
+bool qte_server_create_sem(key_t key)
 {
-    if (!qte_active || !qte_dummy_enabled()) {
+    if (!qte_active || !qte_server_enabled()) {
         return false;
     }
     union {
@@ -2133,7 +2133,7 @@ bool qte_dummy_create_sem(key_t key)
     }
     qte_track_sysv(key, id, true);
     fprintf(stderr,
-            "qemu: QTE dummy: created display-lock semaphore (key %u)\n",
+            "qemu: QTE server: created display-lock semaphore (key %u)\n",
             (unsigned)key);
     return true;
 }
@@ -2270,7 +2270,7 @@ static bool qte_fb_backing_ensure(void)
         qte_lock();
         if (!qte_atexit_done) {
             qte_atexit_done = true;
-            atexit(qte_dummy_preexit);
+            atexit(qte_server_preexit);
         }
         qte_fb_backing = path; /* ownership transferred */
         g_free(lock);
@@ -2344,7 +2344,7 @@ static bool qte_fb_backing_ensure(void)
     qte_lock();
     if (!qte_atexit_done) {
         qte_atexit_done = true;
-        atexit(qte_dummy_preexit);
+        atexit(qte_server_preexit);
     }
     qte_fb_backing = tmpl; /* ownership transferred */
     qte_unlock();
@@ -2360,12 +2360,12 @@ static bool qte_fb_backing_ensure(void)
     return true;
 }
 
-int qte_dummy_fb_open(int flags, mode_t mode)
+int qte_server_fb_open(int flags, mode_t mode)
 {
-    /* qte_dummy_active() covers both variants: the in-process dummy
+    /* qte_server_active() covers both variants: the in-process server
      * server (qte_active) and QTE_QWS_MODE=off, where the guest's
      * real server (qpe -qws) opens /dev/fb0 for its display. */
-    if (!qte_dummy_active() || !qte_dummy_enabled()) {
+    if (!qte_server_active() || !qte_server_enabled()) {
         return -1;
     }
     if (!qte_fb_backing_ensure()) {
@@ -2377,7 +2377,7 @@ int qte_dummy_fb_open(int flags, mode_t mode)
         return -1;
     }
     fprintf(stderr,
-            "qemu: QTE dummy framebuffer: /dev/fb<digits> backed by "
+            "qemu: QTE server framebuffer: /dev/fb<digits> backed by "
             "'%s' (%dx%dx%d)\n", qte_fb_backing, qte_fb_w,
             qte_fb_h, QTE_FB_BPP);
     return fd;
@@ -2386,11 +2386,11 @@ int qte_dummy_fb_open(int flags, mode_t mode)
 /* Recognize fds that refer to the backing file.  Identity is checked
  * by (st_dev, st_ino) rather than by tracking fd numbers, so the
  * answer stays correct after the guest closes and reuses the fd. */
-bool qte_dummy_fb_is(int fd)
+bool qte_server_fb_is(int fd)
 {
     struct stat fst, bst;
 
-    if (!qte_dummy_active() || !qte_dummy_enabled() || !qte_fb_backing) {
+    if (!qte_server_active() || !qte_server_enabled() || !qte_fb_backing) {
         return false;
     }
     if (fstat(fd, &fst) < 0) {
@@ -2461,7 +2461,7 @@ static void qte_fb_fill_fix(void *buf)
  * follow; the backing file only ever grows, because the guest holds an
  * mmap of the geometry it opened at and shrinking the file under it
  * would SIGBUS the guest.  Called from the GUI thread. */
-void qte_dummy_fb_resize(int width, int height)
+void qte_server_fb_resize(int width, int height)
 {
     if (width < 64 || height < 48 || width > 4096 || height > 4096) {
         return;
@@ -2494,7 +2494,7 @@ void qte_dummy_fb_resize(int width, int height)
                     /* The guest keeps its old mapping; the active
                      * geometry may outrun the file until the next
                      * growth succeeds. */
-                    fprintf(stderr, "qemu: QTE dummy: fb grow failed: %s\n",
+                    fprintf(stderr, "qemu: QTE server: fb grow failed: %s\n",
                             strerror(errno));
                 } else {
                     /* The grown range must also read alpha=1. */
@@ -2506,12 +2506,12 @@ void qte_dummy_fb_resize(int width, int height)
         }
     }
     fprintf(stderr,
-            "qemu: QTE dummy: framebuffer resized to %dx%d (stride %d, "
+            "qemu: QTE server: framebuffer resized to %dx%d (stride %d, "
             "notify seq %u)\n", width, height, qte_fb_line, seq);
 }
 
 /* Current geometry for the GUI (display + input mapping). */
-bool qte_dummy_fb_geometry(int *width, int *height, int *line_len)
+bool qte_server_fb_geometry(int *width, int *height, int *line_len)
 {
     qte_lock();
     if (width) {
@@ -2527,7 +2527,7 @@ bool qte_dummy_fb_geometry(int *width, int *height, int *line_len)
     return true;
 }
 
-size_t qte_dummy_fb_ioctl_bufsize(unsigned long cmd)
+size_t qte_server_fb_ioctl_bufsize(unsigned long cmd)
 {
     switch (cmd) {
     case QTE_FBIOGET_VSCREENINFO:
@@ -2539,7 +2539,7 @@ size_t qte_dummy_fb_ioctl_bufsize(unsigned long cmd)
     }
 }
 
-bool qte_dummy_fb_ioctl(unsigned long cmd, void *buf)
+bool qte_server_fb_ioctl(unsigned long cmd, void *buf)
 {
     switch (cmd) {
     case QTE_FBIOGET_VSCREENINFO:
@@ -2584,7 +2584,7 @@ bool qte_dsp_path(const char *path)
 int qte_dsp_open(int flags, mode_t mode)
 {
     (void)mode;
-    if (!qte_dummy_active() || !qte_dummy_enabled()) {
+    if (!qte_server_active() || !qte_server_enabled()) {
         return -1;
     }
     int fd = open("/dev/null", flags, 0);
@@ -2600,13 +2600,13 @@ int qte_dsp_open(int flags, mode_t mode)
 }
 
 /* Recognize fds that refer to the silent sink by (st_dev, st_ino),
- * the same identity scheme qte_dummy_fb_is() uses, so the answer
+ * the same identity scheme qte_server_fb_is() uses, so the answer
  * stays correct across fd reuse. */
 bool qte_dsp_is(int fd)
 {
     struct stat fst, bst;
 
-    if (!qte_dummy_enabled()) {
+    if (!qte_server_enabled()) {
         return false;
     }
     if (fstat(fd, &fst) < 0 || stat("/dev/null", &bst) < 0) {
