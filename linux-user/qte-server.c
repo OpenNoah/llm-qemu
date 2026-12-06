@@ -380,6 +380,8 @@ static bool qte_qws_mode_off(void)
     return m != NULL && strcmp(m, "off") == 0;
 }
 
+/* Server enabled when QEMU_QTE_GUI=1 and framebuffer backing file exists.
+ * Actual initialization happens lazily on first client connection or fb open. */
 static bool qte_server_enabled(void)
 {
     static int state = -1; /* benign race: idempotent computation */
@@ -391,13 +393,13 @@ static bool qte_server_enabled(void)
     return state;
 }
 
-/* QTE_DUMMY_DEBUG=1: trace protocol traffic on stderr. */
+/* QTE_SERVER_DEBUG=1: trace protocol traffic on stderr. */
 static bool qte_debug(void)
 {
     static int state = -1;
 
     if (state < 0) {
-        const char *env = getenv("QTE_DUMMY_DEBUG");
+        const char *env = getenv("QTE_SERVER_DEBUG");
         state = (env && env[0] == '1');
     }
     return state;
@@ -590,7 +592,7 @@ static int qte_next_object_id(void)
 static void qte_send_connected(struct qte_conn *c)
 {
     static const char default_spec[] = "LinuxFb:0";
-    const char *env = getenv("QEMU_QTE_DUMMY_DISPLAY");
+    const char *env = getenv("QEMU_QTE_SERVER_DISPLAY");
     const char *spec = (env && env[0]) ? env : default_spec;
     int len = strlen(spec) + 1;
     uint8_t simple[12];
