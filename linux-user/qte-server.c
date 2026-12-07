@@ -330,6 +330,11 @@ static int qte_next_obj_id = QTE_FIRST_OBJECT_ID;
  * host GUI. */
 static char *qte_fb_backing;
 static int qte_fb_lock_fd = -1;
+/* Server mode with a shared (socket-keyed) backing: this process
+ * attached to an existing file instead of creating it - it must not
+ * clear the screen, show a second GUI window, or unlink the file on
+ * exit (the creator owns all three). */
+static bool qte_fb_backing_attacher;
 
 /* The "pretend it exists" marker file for the QWS socket path, and
  * its persistent read-write mapping of the region-manager segment
@@ -1519,6 +1524,13 @@ static void *qte_sock_accept_loop(void *opaque)
         QemuThread th;
 
         if (cfd < 0) {
+            /* Host signals (SIGCHLD from reaped guest children, timer
+             * signals) interrupt accept() with EINTR; only a real
+             * error ends the loop, or the input socket would go dead
+             * after the first signal-race. */
+            if (errno == EINTR) {
+                continue;
+            }
             break;
         }
         qte_lock();
@@ -1926,9 +1938,11 @@ static void qte_server_cleanup(void)
                 qte_dump_backing(dump);
             }
         }
-        if (qte_fb_lock_fd < 0 || !qte_qws_mode_off()) {
+        if (!qte_fb_backing_attacher
+            && (qte_fb_lock_fd < 0 || !qte_qws_mode_off())) {
             /* Private (server-mode) backings are always removed; a
-             * shared backing only by its display owner, so live
+             * shared backing only by its display owner (mode-off) or
+             * its creator (server mode's socket-keyed name), so live
              * attachers keep their mapping and the next run starts
              * from a clean file. */
             unlink(qte_fb_backing);
@@ -2414,34 +2428,88 @@ static bool qte_fb_backing_ensure(void)
         return true;
     }
 
-    char *tmpl = g_strdup_printf("%s/qemu-qte-fb-XXXXXX",
-                                 g_get_tmp_dir());
-    int fd = mkstemp(tmpl);
+    /* Deterministic per-instance name: processes spawned from this
+     * instance must share its framebuffer.  The execve trap relaunches
+     * qemu for guest children (the IDE's 一键运行 chain: sh ->
+     * embeddedkonsole), and those inherit QEMU_QTE_SOCK; a child that
+     * draws /dev/fb0 directly (konsole runs with QWS_DISPLAY=LinuxFb
+     * like on the device, where every client paints the same physical
+     * screen) has to paint this instance's screen, not an invisible
+     * private one.  The first process to create the file owns it (GUI,
+     * exit cleanup); later processes with the same socket only attach.
+     * Without QEMU_QTE_SOCK, fall back to a private name. */
+    const char *sock = g_getenv("QEMU_QTE_SOCK");
+    char *tmpl = NULL;
+    bool creator = false;
+    int fd = -1;
+
+    if (sock && sock[0]) {
+        char *hash = g_compute_checksum_for_string(G_CHECKSUM_MD5,
+                                                   sock, -1);
+
+        tmpl = g_strdup_printf("%s/qemu-qte-fb-%.12s.img",
+                               g_get_tmp_dir(), hash);
+        g_free(hash);
+        fd = open(tmpl, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+        creator = fd >= 0;
+        if (fd < 0 && errno != EEXIST) {
+            g_free(tmpl);
+            return false;
+        }
+        if (!creator) {
+            fd = open(tmpl, O_RDWR | O_CLOEXEC);
+            if (fd < 0) {
+                g_free(tmpl);
+                return false;
+            }
+            qte_fb_backing_attacher = true;
+        }
+    }
     if (fd < 0) {
-        g_free(tmpl);
-        return false;
+        tmpl = g_strdup_printf("%s/qemu-qte-fb-XXXXXX",
+                               g_get_tmp_dir());
+        fd = mkstemp(tmpl);
+        if (fd < 0) {
+            g_free(tmpl);
+            return false;
+        }
+        creator = true;
     }
     /* Slack rows past the active geometry: QtPalmtop windows can be
      * taller than the screen (rmanager's is 265 px on a 240 px panel)
      * and Qt2's raster driver paints them without clipping; on the
      * real device those writes land in fb memory slack.  Give the
      * backing file (and the smem_len the client mmaps) the same slack
-     * so an out-of-range paint cannot fault. */
-    if (ftruncate(fd, qte_fb_mem + 256 * qte_fb_line) < 0) {
-        int e = errno;
-        close(fd);
-        unlink(tmpl);
-        g_free(tmpl);
-        errno = e;
-        return false;
+     * so an out-of-range paint cannot fault.  Grow only: shrinking
+     * could SIGBUS the owner's live mapping. */
+    {
+        off_t need = (off_t)qte_fb_mem + 256 * qte_fb_line;
+        struct stat st;
+
+        if (fstat(fd, &st) != 0 || st.st_size < need) {
+            if (ftruncate(fd, need) < 0) {
+                int e = errno;
+                close(fd);
+                if (creator) {
+                    unlink(tmpl);
+                }
+                g_free(tmpl);
+                errno = e;
+                return false;
+            }
+        }
     }
     /* Bytes the guest has not painted yet must still read alpha=1
-     * (before any QTE_FB_PATTERN pre-fill, which is opaque anyway). */
-    qte_fb_alpha_fill(tmpl, 0, qte_fb_mem + 256 * qte_fb_line);
+     * (before any QTE_FB_PATTERN pre-fill, which is opaque anyway).
+     * Only the creator clears: an attacher must not wipe the live
+     * screen the owner is showing. */
+    if (creator) {
+        qte_fb_alpha_fill(tmpl, 0, qte_fb_mem + 256 * qte_fb_line);
+    }
     /* QTE_FB_PATTERN=1: pre-fill with opaque magenta so dumps can
      * distinguish "painted black" from "never painted" (a zeroed
      * 32bpp pixel is transparent black). */
-    if (g_getenv("QTE_FB_PATTERN")) {
+    if (creator && g_getenv("QTE_FB_PATTERN")) {
         uint32_t pat = 0xFFFF00FF;
         uint8_t buf[4096];
 
@@ -2472,10 +2540,13 @@ static bool qte_fb_backing_ensure(void)
 
     /* QEMU_QTE_GUI=1: show the emulated screen in a Qt window and
      * forward its mouse/keyboard input to the client (qte-gui.cpp;
-     * a no-op unless the build linked Qt). */
+     * a no-op unless the build linked Qt).  Only the backing's
+     * creator shows it: an attacher (a spawned guest child sharing
+     * the instance's screen) must not open a second window or fight
+     * over input. */
     const char *gui = g_getenv("QEMU_QTE_GUI");
 
-    if (gui && gui[0] && strcmp(gui, "0") != 0) {
+    if (creator && gui && gui[0] && strcmp(gui, "0") != 0) {
         qte_gui_start(qte_fb_backing, qte_fb_w, qte_fb_h);
     }
     return true;
