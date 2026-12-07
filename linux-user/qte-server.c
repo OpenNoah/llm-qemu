@@ -892,11 +892,6 @@ static void qte_win_recompute(void)
                          alloc, n)) {
             continue;
         }
-        if (qte_wins[i].published && getenv("QTE_NO_SHRINK") &&
-            n < qte_wins[i].nalloc) {
-            /* experiment: skip publishing shrunk allocations */
-            continue;
-        }
         memcpy(qte_wins[i].alloc, alloc, sizeof(qte_wins[i].alloc));
         qte_wins[i].nalloc = n;
         qte_wins[i].published = true;
