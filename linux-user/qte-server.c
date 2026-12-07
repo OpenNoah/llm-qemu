@@ -94,15 +94,144 @@ static int qte_fb_mem  = QTE_FB_WIDTH_DEF * (QTE_FB_BPP / 8) *
                          QTE_FB_HEIGHT_DEF;
 static bool qte_fb_geo_init_done;
 
-/* Apply QTE_FB_W/QTE_FB_H once, before the geometry is used. */
+/* Compatibility modes, per launched app.  LIVE: the emulated fb
+ * follows the window - real geometry at startup, resizes forwarded.
+ * FREEZE: real geometry at startup but resizes are not forwarded, the
+ * guest keeps its launch layout (embeddedkonsole, rmanager,
+ * konqueror: launched at the wanted size, never resized
+ * mid-session - rmanager's and konqueror's repaint at a resized
+ * geometry garbles the same way: the whole UI repeated in strips
+ * across the width, unpainted bottom band).  PIN: the fb is pinned
+ * at the device geometry 320x240 whatever -W/-H say, for vendor code
+ * that lays out for the device panel and paints islands elsewhere
+ * (qpe, programSalon) or never grows past it at all (SciCal keeps a
+ * fixed 319x265 device window - pin reproduces the on-device look,
+ * its 25px overflow into the fb slack included).  In FREEZE/PIN the
+ * host GUI stretches the fb image over
+ * whatever window size it is dragged to and maps input through the fb
+ * geometry.  The list lives in a file passed as -qte-compat-modes
+ * FILE (editing it needs no recompile); the QTE_COMPAT_MODES env
+ * overrides it per run; the built-in default is the last resort.
+ * QTE_APP_NAME (set by qte-launch.sh) names the launched guest
+ * binary; unknown apps are LIVE.  The decision is per instance:
+ * every process of the run (server plus execve-trap children)
+ * inherits the same argv and env, so they agree on one geometry. */
+enum qte_compat_mode {
+    QTE_COMPAT_LIVE = 0,
+    QTE_COMPAT_FREEZE,
+    QTE_COMPAT_PIN,
+};
+
+static int qte_compat_mode_cached = -1;
+
+/* Path of the curated mode list, set by -qte-compat-modes FILE (the
+ * launcher passes it; execve-trap children inherit it through
+ * qemu_reexec_argv).  Precedence: the QTE_COMPAT_MODES env (per-run
+ * override) > the file > the built-in default below. */
+const char *qte_compat_modes_file;
+
+/* Look @app up in a "app:mode" list separated by commas/whitespace,
+ * '#' commenting to end of line; true when found. */
+static bool qte_compat_lookup(const char *list, const char *app, int *mode)
+{
+    size_t alen = strlen(app);
+    const char *p = list;
+
+    while (*p) {
+        const char *tok;
+        const char *sep;
+        const char *colon;
+        const char *m;
+        size_t len, mlen;
+
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+        }
+        if (*p == '#') {
+            while (*p && *p != '\n') {
+                p++;
+            }
+            continue;
+        }
+        if (!*p) {
+            break;
+        }
+        tok = p;
+        sep = strpbrk(p, ", \t\r\n");
+        len = sep ? (size_t)(sep - tok) : strlen(tok);
+        colon = memchr(tok, ':', len);
+
+        if (colon && (size_t)(colon - tok) == alen &&
+            strncmp(tok, app, alen) == 0) {
+            m = colon + 1;
+            mlen = (size_t)((tok + len) - m);
+
+            if (mlen == 3 && memcmp(m, "pin", 3) == 0) {
+                *mode = QTE_COMPAT_PIN;
+            } else if (mlen == 6 && memcmp(m, "freeze", 6) == 0) {
+                *mode = QTE_COMPAT_FREEZE;
+            } else if (mlen == 4 && memcmp(m, "live", 4) == 0) {
+                *mode = QTE_COMPAT_LIVE;
+            } else {
+                fprintf(stderr, "qemu: QTE compat: unknown mode "
+                        "%.*s for %s, using live\n",
+                        (int)mlen, m, app);
+                *mode = QTE_COMPAT_LIVE;
+            }
+            return true;
+        }
+        p = sep ? sep + 1 : tok + len;
+    }
+    return false;
+}
+
+static int qte_compat_mode(void)
+{
+    if (qte_compat_mode_cached < 0) {
+        const char *list = getenv("QTE_COMPAT_MODES");
+        const char *app = getenv("QTE_APP_NAME");
+        char *file = NULL;
+        int mode = QTE_COMPAT_LIVE;
+
+        if ((!list || !list[0]) && qte_compat_modes_file) {
+            if (g_file_get_contents(qte_compat_modes_file, &file, NULL,
+                                    NULL)) {
+                list = file;
+            } else {
+                fprintf(stderr, "qemu: QTE compat: cannot read mode file "
+                        "'%s': %s\n", qte_compat_modes_file,
+                        strerror(errno));
+            }
+        }
+        if (!list || !list[0]) {
+            list = "qpe:pin,embeddedkonsole:freeze,programSalon:pin,"
+                   "rmanager:freeze,konqueror:freeze,SciCal:pin,VLE:pin,"
+                   "dms:pin";
+        }
+        if (app && app[0]) {
+            qte_compat_lookup(list, app, &mode);
+        }
+        g_free(file);
+        qte_compat_mode_cached = mode;
+    }
+    return qte_compat_mode_cached;
+}
+
+/* Apply QTE_FB_W/QTE_FB_H once, before the geometry is used.
+ * PIN-mode apps ignore both and stay at the device geometry. */
 static void qte_fb_geo_init(void)
 {
     if (qte_fb_geo_init_done) {
         return;
     }
     qte_fb_geo_init_done = true;
-    qte_fb_w = qte_fb_env("QTE_FB_W", QTE_FB_WIDTH_DEF);
-    qte_fb_h = qte_fb_env("QTE_FB_H", QTE_FB_HEIGHT_DEF);
+    if (qte_compat_mode() == QTE_COMPAT_PIN) {
+        qte_fb_w = QTE_FB_WIDTH_DEF;
+        qte_fb_h = QTE_FB_HEIGHT_DEF;
+    } else {
+        qte_fb_w = qte_fb_env("QTE_FB_W", QTE_FB_WIDTH_DEF);
+        qte_fb_h = qte_fb_env("QTE_FB_H", QTE_FB_HEIGHT_DEF);
+    }
     qte_fb_line = qte_fb_w * (QTE_FB_BPP / 8);
     qte_fb_mem = qte_fb_line * qte_fb_h;
 }
@@ -3032,6 +3161,12 @@ static void qte_fb_fill_fix(void *buf)
 void qte_server_fb_resize(int width, int height)
 {
     if (width < 64 || height < 48 || width > 4096 || height > 4096) {
+        return;
+    }
+    if (qte_compat_mode() != QTE_COMPAT_LIVE) {
+        /* PIN/FREEZE: the window may grow freely and the GUI
+         * stretches the fb image over it, but the guest keeps the
+         * geometry it launched at and gets no resize notification. */
         return;
     }
     qte_lock();

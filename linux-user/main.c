@@ -473,6 +473,13 @@ static void handle_arg_plugin(const char *arg)
 }
 #endif
 
+extern const char *qte_compat_modes_file;
+
+static void handle_arg_qte_compat(const char *arg)
+{
+    qte_compat_modes_file = arg;
+}
+
 struct qemu_argument {
     const char *argv;
     const char *env;
@@ -491,6 +498,10 @@ static const struct qemu_argument arg_table[] = {
      "port",       "wait gdb connection to 'port'"},
     {"L",          "QEMU_LD_PREFIX",   true,  handle_arg_ld_prefix,
      "path",       "set the elf interpreter and file path prefix to 'path'"},
+    {"qte-compat-modes", "QEMU_QTE_COMPAT_MODES", true,
+     handle_arg_qte_compat, "file",
+     "read the QTE compatibility mode list ('app:mode' entries) from "
+     "'file' (overrides the built-in default; see qte-server.c)"},
     {"s",          "QEMU_STACK_SIZE",  true,  handle_arg_stack_size,
      "size",       "set the stack size to 'size' bytes"},
     {"cpu",        "QEMU_CPU",         true,  handle_arg_cpu,
