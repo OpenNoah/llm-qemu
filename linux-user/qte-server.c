@@ -491,6 +491,26 @@ bool qte_fb_path(const char *path)
 /* QWS wire protocol helpers                                           */
 /* ------------------------------------------------------------------ */
 
+/* Input events queued by qte_input_key()/qte_input_mouse() (called
+ * from the Qt GUI thread and the injection socket) and drained by
+ * each serving thread, which owns every write to its client socket.
+ * Each QWS connection has its own ring: input is fanned out to all
+ * clients (each hit-tests its own windows), so one shared queue
+ * would deliver each event to whichever connection polled first.
+ * A full ring drops events: input is transient by nature, and a
+ * stuck client must not wedge the producer. */
+#define QTE_INPUT_KEY   0
+#define QTE_INPUT_MOUSE 1
+#define QTE_INPUT_QUEUE 128
+
+struct qte_input_evt {
+    uint8_t  kind;    /* QTE_INPUT_KEY / QTE_INPUT_MOUSE */
+    uint16_t a, b;    /* key: unicode, keycode | mouse: x, y */
+    uint16_t state;   /* Qt2 ButtonState bits (mods for keys) */
+    int32_t  c;       /* key: unused | mouse: time (ms) */
+    int32_t  d;       /* key: flags (press|autorepeat bits) */
+};
+
 struct qte_conn {
     int fd;
     bool qws;    /* false: sound-server pipe (accept and discard) */
@@ -502,6 +522,11 @@ struct qte_conn {
     /* Last framebuffer resize sequence announced to this connection
      * (qte_fb_resize_seq): a mismatch means a MaxWindowRect is due. */
     unsigned resize_seq;
+    /* Per-connection input ring (fanned out to every QWS client).
+     * iq_head is written by qte_input_push() (any thread, under
+     * qte_lock), iq_tail by this connection's serving thread. */
+    struct qte_input_evt iq[QTE_INPUT_QUEUE];
+    unsigned iq_head, iq_tail;
 };
 
 /* Write @n bytes, surviving partial writes and EINTR. */
@@ -702,11 +727,46 @@ struct qte_win {
     uint8_t alloc[QTE_RECTS_PER_REGION][16]; /* last published */
     int nalloc;
     bool published;
+    /* The connection that registered the window: its RegionModified
+     * publications go there (several clients can be connected - the
+     * main app and, relayed through the instance's QWS relay socket,
+     * spawned children such as the IDE's konsole). */
+    struct qte_conn *owner;
 };
 
 static struct qte_win qte_wins[QTE_WIN_STACK];
 static int qte_nwins;
 static struct qte_conn *qte_qws_conn;
+
+/* All live connections, for input fan-out and disconnect cleanup.
+ * Mutated under qte_lock (serving threads add/remove; qte_input_push
+ * iterates from the GUI thread). */
+#define QTE_MAX_CONNS 8
+static struct qte_conn *qte_conns[QTE_MAX_CONNS];
+static int qte_nconns;
+
+static void qte_conn_add(struct qte_conn *c)
+{
+    qte_lock();
+    if (qte_nconns < (int)(sizeof(qte_conns) / sizeof(qte_conns[0]))) {
+        qte_conns[qte_nconns++] = c;
+    }
+    qte_unlock();
+}
+
+static void qte_conn_remove(struct qte_conn *c)
+{
+    qte_lock();
+    for (int i = 0; i < qte_nconns; i++) {
+        if (qte_conns[i] == c) {
+            memmove(&qte_conns[i], &qte_conns[i + 1],
+                    (size_t)(qte_nconns - i - 1) * sizeof(qte_conns[0]));
+            qte_nconns--;
+            break;
+        }
+    }
+    qte_unlock();
+}
 
 static int qte_win_find(int id)
 {
@@ -808,15 +868,24 @@ static int qte_rects_eq(const uint8_t (*a)[16], int na,
 
 /* Recompute every allocation; publish the changed ones to the region
  * manager and notify their owners with a RegionModified (ack set),
- * which is what repaints grown areas after a hide. */
+ * which is what repaints grown areas after a hide.  Caller holds
+ * qte_lock (several serving threads mutate the stack concurrently). */
 static void qte_win_recompute(void)
 {
-    if (!qte_qws_conn || getenv("QTE_NO_PUBLISH")) {
+    if (getenv("QTE_NO_PUBLISH")) {
         return;
     }
     for (int i = 0; i < qte_nwins; i++) {
         uint8_t alloc[QTE_RECTS_PER_REGION][16];
         int n = qte_win_alloc(i, alloc, QTE_RECTS_PER_REGION);
+        /* Publications go to the connection that owns the window;
+         * the first QWS client is the fallback for unowned windows. */
+        struct qte_conn *dst = qte_wins[i].owner
+                                   ? qte_wins[i].owner : qte_qws_conn;
+
+        if (!dst) {
+            continue;
+        }
 
         if (qte_wins[i].published &&
             qte_rects_eq(qte_wins[i].alloc, qte_wins[i].nalloc,
@@ -887,16 +956,17 @@ static void qte_win_recompute(void)
             QTE_PUT32(bound + 4, by1);
             QTE_PUT32(bound + 8, bx2 - bx1);
             QTE_PUT32(bound + 12, by2 - by1);
-            qte_send_region_modify(qte_qws_conn, qte_wins[i].id,
+            qte_send_region_modify(dst, qte_wins[i].id,
                                    bound, 1, false);
         } else {
-            qte_send_region_modify(qte_qws_conn, qte_wins[i].id,
+            qte_send_region_modify(dst, qte_wins[i].id,
                                    NULL, 0, false);
         }
     }
 }
 
-static void qte_win_stack_add(int id, const uint8_t *rects, int nrects)
+static void qte_win_stack_add(int id, const uint8_t *rects, int nrects,
+                              struct qte_conn *owner)
 {
     int idx = qte_win_find(id);
     bool fresh = idx < 0;
@@ -917,6 +987,7 @@ static void qte_win_stack_add(int id, const uint8_t *rects, int nrects)
      * quadrants (the command dialog rendered as split side-by-side
      * panels). */
     qte_wins[idx].id = id;
+    qte_wins[idx].owner = owner;
     qte_wins[idx].nrects = nrects < QTE_RECTS_PER_REGION ? nrects
                                                          : QTE_RECTS_PER_REGION;
     for (int r = 0; r < qte_wins[idx].nrects; r++) {
@@ -974,6 +1045,44 @@ static void qte_win_stack_remove(int id)
     /* mark the shifted tail unpublished so it republishes */
     if (qte_nwins > 0) {
         qte_wins[qte_nwins - 1].published = false;
+    }
+    qte_win_recompute();
+}
+
+/* A QWS client went away: drop its windows from the stack and
+ * recompute, so the areas they covered are re-exposed to the windows
+ * underneath - the server redraws what was beneath an exiting app,
+ * like the device's window server does.  Caller holds qte_lock. */
+static void qte_wins_drop_owner(struct qte_conn *c)
+{
+    bool dropped = false;
+
+    for (int i = 0; i < qte_nwins; ) {
+        if (qte_wins[i].owner == c) {
+            memmove(&qte_wins[i], &qte_wins[i + 1],
+                    (size_t)(qte_nwins - i - 1) * sizeof(struct qte_win));
+            qte_nwins--;
+            dropped = true;
+        } else {
+            i++;
+        }
+    }
+    if (!dropped) {
+        return;
+    }
+    if (qte_nwins > 0) {
+        qte_wins[qte_nwins - 1].published = false;
+    }
+    /* Surviving connections whose winid named a dropped window fall
+     * back to the top of the remaining stack (same rule as the
+     * hide/destroy paths). */
+    for (int j = 0; j < qte_nconns; j++) {
+        struct qte_conn *o = qte_conns[j];
+
+        if (!o->qws || qte_win_find(o->winid) >= 0) {
+            continue;
+        }
+        o->winid = qte_nwins > 0 ? qte_wins[qte_nwins - 1].id : 0;
     }
     qte_win_recompute();
 }
@@ -1156,8 +1265,9 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
             } else {
                 nrects = 0;
             }
+            qte_lock();
             if (nrects > 0) {
-                qte_win_stack_add(window, raw, nrects);
+                qte_win_stack_add(window, raw, nrects, c);
                 /* Remember the shown window: input events (which the
                  * client resolves via QWidget::find()) address it. */
                 c->winid = window;
@@ -1172,6 +1282,7 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
                     c->winid = qte_wins[qte_nwins - 1].id;
                 }
             }
+            qte_unlock();
             /* The ack bit releases the client's waitForRegionAck() on
              * every region operation — hides included (the real server
              * acks them; ack=0 here left the client spinning and the
@@ -1186,6 +1297,7 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
         if (simple_len >= 4) {
             int win = (int)QTE_GET32(simple);
 
+            qte_lock();
             qte_win_stack_remove(win);
             /* Mouse events are stamped with the last registered
              * window (the client dispatches them by it).  When that
@@ -1196,6 +1308,7 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
             if (c->winid == win && qte_nwins > 0) {
                 c->winid = qte_wins[qte_nwins - 1].id;
             }
+            qte_unlock();
         }
         break;
 
@@ -1213,8 +1326,10 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
          * (its unknown-window path acks immediately; a tracked window
          * gets the ack via updateAllocation()). */
         if (simple_len >= 4) {
+            qte_lock();
             qte_win_stack_raise((int)QTE_GET32(simple));
             qte_win_recompute();
+            qte_unlock();
             qte_send_region_ack(c, (int)QTE_GET32(simple));
         }
         break;
@@ -1282,24 +1397,8 @@ static void qte_handle_command(struct qte_conn *c, uint32_t type,
 /* Input event injection (Qt GUI thread -> QWS client)                 */
 /* ------------------------------------------------------------------ */
 
-/* Queued by qte_input_key()/qte_input_mouse() (called from the Qt GUI
- * thread) and drained by the serving thread, which owns every write to
- * the client socket.  A full queue drops events: input is transient by
- * nature, and a stuck client must not wedge the producer. */
-#define QTE_INPUT_KEY   0
-#define QTE_INPUT_MOUSE 1
-#define QTE_INPUT_QUEUE 128
-
-struct qte_input_evt {
-    uint8_t  kind;    /* QTE_INPUT_KEY / QTE_INPUT_MOUSE */
-    uint16_t a, b;    /* key: unicode, keycode | mouse: x, y */
-    uint16_t state;   /* Qt2 ButtonState bits (mods for keys) */
-    int32_t  c;       /* key: unused | mouse: time (ms) */
-    int32_t  d;       /* key: flags (press|autorepeat bits) */
-};
-
-static struct qte_input_evt qte_input_q[QTE_INPUT_QUEUE];
-static unsigned qte_input_head, qte_input_tail;
+/* The per-connection input rings live in struct qte_conn (fanned out
+ * by qte_input_push, drained by qte_pump_input). */
 
 /* QTE_QWS_MODE=off: the host GUI's mouse events have no server
  * thread to consume them, so route them into the emulated /dev/jz_ts
@@ -1372,14 +1471,30 @@ static void qte_input_push(const struct qte_input_evt *e)
     if (e->kind == QTE_INPUT_MOUSE && qte_qws_mode_off()) {
         qte_jz_ts_mouse(e->a, e->b, e->state);
     }
+    /* Fan out to every QWS connection's ring: each client receives
+     * every event and hit-tests it against its own windows (the
+     * vendor clients drop events outside their allocation). */
     qte_lock();
-    unsigned next = (qte_input_head + 1) % QTE_INPUT_QUEUE;
+    for (int i = 0; i < qte_nconns; i++) {
+        struct qte_conn *c = qte_conns[i];
+        unsigned next;
 
-    if (next != qte_input_tail) {
-        qte_input_q[qte_input_head] = *e;
-        qte_input_head = next;
+        if (!c->qws) {
+            continue;
+        }
+        next = (c->iq_head + 1) % QTE_INPUT_QUEUE;
+
+        if (next != c->iq_tail) {
+            c->iq[c->iq_head] = *e;
+            c->iq_head = next;
+        }
     }
     qte_unlock();
+    if (e->kind == QTE_INPUT_KEY) {
+        qte_sock_broadcast("M %u %u %u %d", e->a, e->b, e->state, e->d);
+    } else {
+        qte_sock_broadcast("M %u %u %u %d", e->a, e->b, e->state, e->c);
+    }
 }
 
 void qte_input_key(uint16_t unicode, uint16_t keycode, uint16_t mods,
@@ -1607,6 +1722,48 @@ static void qte_send_mouse(struct qte_conn *c, int x, int y,
     qte_send_frame(c->fd, QTE_EV_MOUSE, simple, sizeof(simple), NULL, 0);
 }
 
+/* Multi-client routing: with several QWS connections, an event goes
+ * only to the client whose window is on top there - mouse: the
+ * topmost window whose allocation contains the point; key: the
+ * topmost window (the active one).  The real server hit-tests like
+ * this; fanning every event to every client let the IDE's toolbar X
+ * close the IDE while a fullscreen konsole was on top.  A single
+ * client keeps the old behaviour (everything delivered, stamped with
+ * the connection's last window).  Caller holds qte_lock. */
+static bool qte_route_ok(struct qte_conn *c, const struct qte_input_evt *e)
+{
+    int nqws = 0;
+
+    for (int i = 0; i < qte_nconns; i++) {
+        if (qte_conns[i]->qws) {
+            nqws++;
+        }
+    }
+    if (nqws <= 1) {
+        return true;
+    }
+    if (e->kind == QTE_INPUT_KEY) {
+        /* The topmost window is the active one. */
+        return qte_nwins > 0 && qte_wins[qte_nwins - 1].owner == c;
+    }
+    /* Mouse: the topmost window whose allocation ({x, y, w, h})
+     * contains the point wins. */
+    for (int i = qte_nwins - 1; i >= 0; i--) {
+        for (int r = 0; r < qte_wins[i].nalloc; r++) {
+            int x = (int)QTE_GET32(qte_wins[i].alloc[r]);
+            int y = (int)QTE_GET32(qte_wins[i].alloc[r] + 4);
+            int w = (int)QTE_GET32(qte_wins[i].alloc[r] + 8);
+            int h = (int)QTE_GET32(qte_wins[i].alloc[r] + 12);
+
+            if (e->a >= (uint16_t)x && e->a < (uint16_t)(x + w) &&
+                e->b >= (uint16_t)y && e->b < (uint16_t)(y + h)) {
+                return qte_wins[i].owner == c;
+            }
+        }
+    }
+    return false; /* outside every window */
+}
+
 /* Deliver queued input to this connection.  Only QWS connections
  * receive events; the window id is resolved here (the client tracks
  * its own top-level window by it). */
@@ -1624,19 +1781,23 @@ static void qte_pump_input(struct qte_conn *c)
     }
     for (;;) {
         struct qte_input_evt e;
+        bool route;
 
         qte_lock();
-        if (qte_input_tail == qte_input_head) {
+        if (c->iq_tail == c->iq_head) {
             qte_unlock();
             return;
         }
-        e = qte_input_q[qte_input_tail];
-        qte_input_tail = (qte_input_tail + 1) % QTE_INPUT_QUEUE;
+        e = c->iq[c->iq_tail];
+        c->iq_tail = (c->iq_tail + 1) % QTE_INPUT_QUEUE;
+        route = qte_route_ok(c, &e);
         qte_unlock();
 
+        if (!route) {
+            continue; /* another client's window is on top here */
+        }
         if (e.kind == QTE_INPUT_KEY) {
             qte_send_key(c, e.a, e.b, e.state, (uint32_t)e.d);
-            qte_sock_broadcast("M %u %u %u %d", e.a, e.b, e.state, e.d);
         } else {
             if (qte_debug()) {
                 fprintf(stderr, "qemu: QTE: pump mouse conn %d winid %d "
@@ -1644,7 +1805,6 @@ static void qte_pump_input(struct qte_conn *c)
                         e.a, e.b, e.state, e.c);
             }
             qte_send_mouse(c, e.a, e.b, e.state, e.c);
-            qte_sock_broadcast("M %u %u %u %d", e.a, e.b, e.state, e.c);
         }
     }
 }
@@ -1737,6 +1897,12 @@ static void *qte_server_serve(void *opaque)
         c->resize_seq = qte_fb_resize_seq; /* handshake covered it */
     }
     qte_command_loop(c);
+    if (c->qws) {
+        qte_conn_remove(c);
+        qte_lock();
+        qte_wins_drop_owner(c);
+        qte_unlock();
+    }
     close(c->fd);
     free(c);
     return NULL;
@@ -1772,6 +1938,151 @@ static void qte_server_install_atfork(void)
     pthread_atfork(NULL, NULL, qte_server_atfork_child);
 }
 
+/* Relay socket for processes spawned from this instance.  The server
+ * is in-process, so a guest child re-launched through the execve trap
+ * (the IDE's 一键运行 chain: sh -> embeddedkonsole) would otherwise
+ * take over the QWS connect into an isolated second server: its
+ * client registered windows nobody published to, and it hijacked the
+ * input socket.  The owning process listens on a socket whose name is
+ * derived from QEMU_QTE_SOCK (sibling instances stay separate); a
+ * spawned process joins it instead of serving locally, so every
+ * client of the instance shares one window stack - and when a spawned
+ * app exits, the server re-exposes the windows underneath. */
+static char *qte_qws_relay_path(void)
+{
+    const char *sock = g_getenv("QEMU_QTE_SOCK");
+    char *hash, *path;
+
+    if (!sock || !sock[0]) {
+        return NULL;
+    }
+    hash = g_compute_checksum_for_string(G_CHECKSUM_MD5, sock, -1);
+    path = g_strdup_printf("%s/qemu-qte-qws-%.12s.sock",
+                           g_get_tmp_dir(), hash);
+    g_free(hash);
+    return path;
+}
+
+static char *qte_relay_path; /* set by the owning process only */
+
+static void *qte_relay_accept_loop(void *opaque)
+{
+    int lfd = (int)(intptr_t)opaque;
+
+    for (;;) {
+        int fd = accept(lfd, NULL, NULL);
+        QemuThread thread;
+        struct qte_conn *c;
+
+        if (fd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        c = g_new0(struct qte_conn, 1);
+        c->fd = fd;
+        c->qws = true;
+        c->cid = qte_next_object_id();
+        qte_conn_add(c);
+        qemu_thread_create(&thread, "qte-relay", qte_server_serve, c,
+                           QEMU_THREAD_DETACHED);
+    }
+    close(lfd);
+    return NULL;
+}
+
+/* Own the relay socket: unlink any stale file (a previous instance's
+ * dead listener), bind, and accept. */
+static void qte_relay_setup(void)
+{
+    char *path = qte_qws_relay_path();
+    struct sockaddr_un addr;
+    QemuThread thread;
+    int fd;
+
+    if (!path || qte_relay_path) {
+        g_free(path);
+        return;
+    }
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        g_free(path);
+        return;
+    }
+    unlink(path);
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    g_strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        listen(fd, 4) < 0) {
+        int e = errno;
+        close(fd);
+        g_free(path);
+        if (qte_debug()) {
+            fprintf(stderr, "qemu: QTE server: relay bind failed: %s\n",
+                    strerror(e));
+        }
+        return;
+    }
+    qte_relay_path = path; /* ownership transferred */
+    qemu_thread_create(&thread, "qte-relay-acc", qte_relay_accept_loop,
+                       (void *)(intptr_t)fd, QEMU_THREAD_DETACHED);
+    if (qte_debug()) {
+        fprintf(stderr, "qemu: QTE server: QWS relay listening on '%s'\n",
+                path);
+    }
+}
+
+/* Join an already-running instance's server (a spawned process).
+ * True when the guest's fd is now a connection to it. */
+static bool qte_relay_join(int sockfd)
+{
+    char *path = qte_qws_relay_path();
+    struct sockaddr_un addr;
+    int rfd;
+
+    if (!path) {
+        return false;
+    }
+    rfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (rfd < 0) {
+        g_free(path);
+        return false;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    g_strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    if (connect(rfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(rfd);
+        g_free(path);
+        return false; /* no instance server: serve locally below */
+    }
+    g_free(path);
+    if (dup2(rfd, sockfd) < 0) {
+        int e = errno;
+        close(rfd);
+        errno = e;
+        return false;
+    }
+    if (rfd != sockfd) {
+        close(rfd);
+    }
+    /* The guest now talks to the owning process's server.  This
+     * process still emulates the device side (fb backing attach,
+     * SysV attach - same keys, same host objects) but owns none of
+     * it: no local server, no input socket, no host-object cleanup
+     * (they belong to the owning process). */
+    qte_lock();
+    qte_active = true;
+    qte_unlock();
+    qte_cleanup_forbidden = true;
+    if (qte_debug()) {
+        fprintf(stderr, "qemu: QTE server: joined the instance QWS relay\n");
+    }
+    return true;
+}
+
 int qte_server_takeover_connect(int sockfd, const char *sun_path,
                                size_t pathlen)
 {
@@ -1792,6 +2103,9 @@ int qte_server_takeover_connect(int sockfd, const char *sun_path,
     if (!is_qte && !qte_is_sound_pipe(sun_path, pathlen)) {
         return -1;
     }
+    if (is_qte && qte_relay_join(sockfd)) {
+        return 0;
+    }
 
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
         return -1;
@@ -1811,8 +2125,9 @@ int qte_server_takeover_connect(int sockfd, const char *sun_path,
     c->fd = sv[0];
     c->qws = is_qte;
     c->cid = qte_next_object_id();
+    qte_conn_add(c);
     if (is_qte && !qte_qws_conn) {
-        qte_qws_conn = c; /* publications go to the one QWS client */
+        qte_qws_conn = c; /* fallback publication target */
     }
 
     qte_lock();
@@ -1822,6 +2137,9 @@ int qte_server_takeover_connect(int sockfd, const char *sun_path,
     qte_server_install_signal_handlers();
     qte_server_install_atfork();
     qte_sock_setup();
+    if (is_qte) {
+        qte_relay_setup();
+    }
 
     qemu_thread_create(&thread, "qte-server", qte_server_serve, c,
                        QEMU_THREAD_DETACHED);
@@ -1921,6 +2239,11 @@ static void qte_server_cleanup(void)
         } else {
             shmctl(qte_sysv[i].id, IPC_RMID, NULL);
         }
+    }
+    if (qte_relay_path) {
+        /* The owning process removes its relay socket; spawned
+         * processes never set it (they joined instead). */
+        unlink(qte_relay_path);
     }
     if (qte_fb_backing) {
         /* QEMU_QTE_FB_DUMP=<path>: keep a copy of the final screen.
