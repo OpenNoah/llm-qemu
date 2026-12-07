@@ -41,6 +41,11 @@ bool qte_socket_path(const char *path, size_t maxlen);
 /* True if @path names a framebuffer device: /dev/fb<digits>. */
 bool qte_fb_path(const char *path);
 
+/* True if this instance's QWS relay socket is listening (a server
+ * owns the instance).  The execve trap uses it to decide whether
+ * spawned children should drop QWS_DISPLAY and join the server. */
+bool qte_relay_available(void);
+
 /* Full resolver for stat-family lookups (drop-in for path()).  For a
  * Qt/Embedded socket path: make sure the "pretend it exists" marker
  * file is in place (and pre-create the SysV objects the absent QWS

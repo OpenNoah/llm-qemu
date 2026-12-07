@@ -9655,6 +9655,30 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
             goto execve_end; /* frees argp/envp and unlocks strings */
         }
         if (nargv) {
+            /* Drop QWS_DISPLAY from the child's environment when an
+             * instance server is up: the vendor libqte reads it as
+             * "standalone direct-fb, no window-server connection".
+             * The main app needs it (its dialogs render with the
+             * window-manager decoration), but a spawned GUI child
+             * (the IDE's konsole) must join the instance's server
+             * via the QWS relay instead of painting the screen
+             * outside it. */
+            char **envp_child = envp;
+
+            if (qte_relay_available()) {
+                int nenv = 0, j = 0, k;
+
+                for (k = 0; envp[k]; k++) {
+                    nenv++;
+                }
+                envp_child = g_new0(char *, nenv + 1);
+                for (k = 0; envp[k]; k++) {
+                    if (!strncmp(envp[k], "QWS_DISPLAY=", 12)) {
+                        continue;
+                    }
+                    envp_child[j++] = envp[k];
+                }
+            }
             fprintf(stderr, "qemu: execve trap: relaunching '%s' "
                             "with %s\n", (const char *)p,
                     qemu_reexec_argv[0]);
@@ -9670,7 +9694,7 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
                     fclose(dbg);
                 }
             }
-            execve("/proc/self/exe", nargv, envp);
+            execve("/proc/self/exe", nargv, envp_child);
             /* execve failed: fall back to the pass-through below. */
             if (getenv("QTE_TRAP_DEBUG")) {
                 FILE *dbg = fopen("/tmp/opencode/trapdbg.log", "a");
@@ -9679,6 +9703,9 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
                             strerror(errno));
                     fclose(dbg);
                 }
+            }
+            if (envp_child != envp) {
+                g_free(envp_child);
             }
             g_free(nargv);
             g_free(prog);

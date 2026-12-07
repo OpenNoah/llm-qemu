@@ -1965,6 +1965,24 @@ static char *qte_qws_relay_path(void)
 
 static char *qte_relay_path; /* set by the owning process only */
 
+/* Is an instance QWS relay listening?  Spawned processes use this to
+ * decide whether to strip QWS_DISPLAY (see the execve trap): with a
+ * server to join, children must connect instead of painting the
+ * screen standalone. */
+bool qte_relay_available(void)
+{
+    char *path = qte_qws_relay_path();
+    struct stat st;
+    bool yes;
+
+    if (!path) {
+        return false;
+    }
+    yes = stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
+    g_free(path);
+    return yes;
+}
+
 static void *qte_relay_accept_loop(void *opaque)
 {
     int lfd = (int)(intptr_t)opaque;
