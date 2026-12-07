@@ -998,9 +998,20 @@ static void qte_win_stack_add(int id, const uint8_t *rects, int nrects,
          * request from y=26-30) up by the band height.  Known windows
          * are left verbatim: the IDE re-registers the main window
          * with quadrant rects while a dialog is open, and those must
-         * not be extended. */
+         * not be extended.
+         *
+         * The shift is now opt-in (QTE_BAND_SHIFT=1): the dms
+         * notification (注意, requested at y1=44) painted ONLY its OK
+         * button with the shift - the client's expose mapping breaks
+         * for dialogs that draw their own title bar, leaving the
+         * background/message unpainted - while without it the dialog
+         * renders perfectly (band, message, button).  The windows
+         * 7d196eaa7a targeted (一键运行 dialog, message boxes) have
+         * not been re-verified without the shift; if their title bar
+         * ever regresses to a bare floating panel, that is the knob
+         * to revisit (doc: qemu-user-debugging-notes.md). */
         int y1 = (int)QTE_GET32(rects + r * 16 + 4);
-        int shift = (fresh && y1 >= 40) ? 27 : 0;
+        int shift = (fresh && y1 >= 40 && getenv("QTE_BAND_SHIFT")) ? 27 : 0;
 
         memcpy(qte_wins[idx].rects[r], rects + r * 16, 16);
         if (shift) {
@@ -2679,6 +2690,10 @@ static bool qte_fb_backing_ensure(void)
     if (qte_fb_backing) {
         return true;
     }
+    /* Geometry must be applied before either branch uses it; the
+     * mode-off variant never goes through the takeover path that
+     * used to call this, so QTE_FB_W/H were ignored there. */
+    qte_fb_geo_init();
 
     if (qte_qws_mode_off()) {
         /* Shared-screen variant: every process that opens
