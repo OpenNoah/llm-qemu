@@ -894,6 +894,7 @@ static void qte_win_recompute(void)
 static void qte_win_stack_add(int id, const uint8_t *rects, int nrects)
 {
     int idx = qte_win_find(id);
+    bool fresh = idx < 0;
 
     if (idx < 0) {
         if (qte_nwins >= QTE_WIN_STACK) {
@@ -914,7 +915,26 @@ static void qte_win_stack_add(int id, const uint8_t *rects, int nrects)
     qte_wins[idx].nrects = nrects < QTE_RECTS_PER_REGION ? nrects
                                                          : QTE_RECTS_PER_REGION;
     for (int r = 0; r < qte_wins[idx].nrects; r++) {
+        /* Title-bar decoration band: freshly registered windows
+         * (dialogs, message boxes) below the menu bar request only
+         * their client rect, but the window manager paints the title
+         * bar in a 27px band directly above it.  Without the band in
+         * the published allocation, decor_allocated_region = alloc &
+         * band comes out empty and the manager never paints the title
+         * bar (the 一键运行 dialog and message boxes rendered as
+         * bare floating panels).  Extend the top of fresh windows
+         * requested below the menu bar (threshold 40: the menus
+         * request from y=26-30) up by the band height.  Known windows
+         * are left verbatim: the IDE re-registers the main window
+         * with quadrant rects while a dialog is open, and those must
+         * not be extended. */
+        int y1 = (int)QTE_GET32(rects + r * 16 + 4);
+        int shift = (fresh && y1 >= 40) ? 27 : 0;
+
         memcpy(qte_wins[idx].rects[r], rects + r * 16, 16);
+        if (shift) {
+            QTE_PUT32(qte_wins[idx].rects[r] + 4, y1 - shift);
+        }
     }
     qte_win_recompute();
 }
