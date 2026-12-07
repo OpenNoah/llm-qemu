@@ -9522,6 +9522,32 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
         exe = exec_path;
     }
 
+    /* Relative guest pathnames: path() only rewrites absolute names,
+     * so a relative execve - the IDE's run step is
+     * sh -c '...; ./targ' - reached the host kernel with the relative
+     * name and died with ENOEXEC on a target binary ("cannot execute
+     * binary file").  The host cwd tracks the guest's (chdir maps it
+     * into the prefix), so resolve the relative name against it and
+     * let the trap below treat it as an absolute host path. */
+    char relcwd[PATH_MAX];
+    char relfull[PATH_MAX];
+    const char *relres = NULL;
+
+    if (exe[0] != '/' && path_prefix_active()
+        && getcwd(relcwd, sizeof relcwd)) {
+        char *full = g_build_filename(relcwd, (const char *)p, NULL);
+        size_t fl = strlen(full);
+
+        if (fl < sizeof relfull) {
+            memcpy(relfull, full, fl + 1);
+            relres = relfull;
+        }
+        g_free(full);
+    }
+    if (relres) {
+        exe = relres;
+    }
+
     /* Guest execve trap: relaunch target-architecture binaries (and
      * #! scripts interpreted by one) with ourselves rather than
      * passing them to the host kernel, which cannot exec them without
@@ -9530,9 +9556,10 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
      * command line (options preserved via qemu_reexec_argv) aimed at
      * the guest pathname; the guest's argv/envp become the new qemu's
      * command line and environment, so the guest sees a normal
-     * execve().  Only absolute pathnames are trapped; everything else
+     * execve().  Absolute pathnames (and relative ones resolved
+     * against the mapped cwd above) are trapped; everything else
      * falls through to the legacy pass-through below. */
-    if (qemu_reexec_argv && ((const char *)p)[0] == '/') {
+    if (qemu_reexec_argv && exe[0] == '/') {
         char **nargv = NULL;
         char *prog = NULL;
         int n0 = qemu_reexec_optind;
