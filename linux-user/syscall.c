@@ -9655,30 +9655,12 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
             goto execve_end; /* frees argp/envp and unlocks strings */
         }
         if (nargv) {
-            /* Drop QWS_DISPLAY from the child's environment when an
-             * instance server is up: the vendor libqte reads it as
-             * "standalone direct-fb, no window-server connection".
-             * The main app needs it (its dialogs render with the
-             * window-manager decoration), but a spawned GUI child
-             * (the IDE's konsole) must join the instance's server
-             * via the QWS relay instead of painting the screen
-             * outside it. */
-            char **envp_child = envp;
+            /* The child-environment policy is the QWS server's
+             * (qte_child_envp): it strips QWS_DISPLAY from spawned
+             * children when an instance server is up, so they join
+             * it via the relay instead of painting standalone. */
+            char **envp_child = qte_child_envp(envp);
 
-            if (qte_relay_available()) {
-                int nenv = 0, j = 0, k;
-
-                for (k = 0; envp[k]; k++) {
-                    nenv++;
-                }
-                envp_child = g_new0(char *, nenv + 1);
-                for (k = 0; envp[k]; k++) {
-                    if (!strncmp(envp[k], "QWS_DISPLAY=", 12)) {
-                        continue;
-                    }
-                    envp_child[j++] = envp[k];
-                }
-            }
             fprintf(stderr, "qemu: execve trap: relaunching '%s' "
                             "with %s\n", (const char *)p,
                     qemu_reexec_argv[0]);

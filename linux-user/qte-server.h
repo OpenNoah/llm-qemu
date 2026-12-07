@@ -42,9 +42,19 @@ bool qte_socket_path(const char *path, size_t maxlen);
 bool qte_fb_path(const char *path);
 
 /* True if this instance's QWS relay socket is listening (a server
- * owns the instance).  The execve trap uses it to decide whether
- * spawned children should drop QWS_DISPLAY and join the server. */
+ * owns the instance). */
 bool qte_relay_available(void);
+
+/* Environment for a guest child the execve trap is relaunching.
+ * When this instance's QWS server is up, QWS_DISPLAY is stripped:
+ * the vendor libqte reads it as "standalone direct-fb, no
+ * window-server connection", which the main app needs for its
+ * window-manager decoration but which would keep spawned GUI
+ * children (the IDE's konsole) off the server's window stack.
+ * Returns @envp unchanged when there is nothing to strip; otherwise
+ * a newly allocated array (entries borrowed from @envp) that the
+ * caller must g_free() when it differs from @envp. */
+char **qte_child_envp(char **envp);
 
 /* Full resolver for stat-family lookups (drop-in for path()).  For a
  * Qt/Embedded socket path: make sure the "pretend it exists" marker

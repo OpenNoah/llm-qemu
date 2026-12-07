@@ -1965,10 +1965,7 @@ static char *qte_qws_relay_path(void)
 
 static char *qte_relay_path; /* set by the owning process only */
 
-/* Is an instance QWS relay listening?  Spawned processes use this to
- * decide whether to strip QWS_DISPLAY (see the execve trap): with a
- * server to join, children must connect instead of painting the
- * screen standalone. */
+/* Is an instance QWS relay listening? */
 bool qte_relay_available(void)
 {
     char *path = qte_qws_relay_path();
@@ -1981,6 +1978,34 @@ bool qte_relay_available(void)
     yes = stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
     g_free(path);
     return yes;
+}
+
+/* The child-environment policy belongs to the QWS server, not to the
+ * generic execve trap: with this instance's server up, spawned GUI
+ * children must join it (via the relay) instead of inheriting the
+ * main app's QWS_DISPLAY=LinuxFb:0, which the vendor libqte reads as
+ * "standalone direct-fb, no window-server connection".  The main app
+ * itself keeps the variable (its dialogs render with the
+ * window-manager decoration only on that path). */
+char **qte_child_envp(char **envp)
+{
+    int n = 0, j = 0, k;
+    char **out;
+
+    if (!qte_relay_available()) {
+        return envp;
+    }
+    for (k = 0; envp[k]; k++) {
+        n++;
+    }
+    out = g_new0(char *, n + 1);
+    for (k = 0; envp[k]; k++) {
+        if (!strncmp(envp[k], "QWS_DISPLAY=", 12)) {
+            continue;
+        }
+        out[j++] = envp[k];
+    }
+    return out;
 }
 
 static void *qte_relay_accept_loop(void *opaque)
