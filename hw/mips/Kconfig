@@ -86,3 +86,24 @@ config MIPS_BOSTON
 
 config FW_CFG_MIPS
     bool
+
+# noah-virt product machine (NP1500/NP1501/NP6800+ on the stock mainline
+# kernel, UHI DTB handoff): assembles its device set from stock models
+# only. The machine (hw/mips/noah_virt.c, Phase 1) instantiates these via
+# sysbus; most are not user-creatable, so they are verified in the binary
+# rather than via "-device help".
+config NOAH_VIRT
+    bool
+    default y
+    depends on MIPS && !TARGET_BIG_ENDIAN
+    select SERIAL_MM          # 16550 MMIO console UART
+    select FW_CFG_MIPS        # MIPS fw_cfg arch key helpers
+    select FW_CFG_DMA         # fw_cfg DMA interface + ramfb scanout
+    select DEVICE_TREE        # libfdt: QEMU-generated DTB (boston pattern)
+    select VIRTIO_MMIO        # non-PCI virtio transport
+    select VIRTIO_BLK         # rootfs (ext2 + qcow2 overlay)
+    select VIRTIO_NET         # networking
+    select VIRTIO_SND         # audio (virtio-mmio transport)
+    select USB_OHCI_SYSBUS    # sysbus OHCI for usb-kbd/usb-tablet input
+    select GOLDFISH_RTC       # RTC: google,goldfish-rtc (mainline rtc-goldfish)
+    select PL110              # pl111 video fallback (16 bpp RGB565)
