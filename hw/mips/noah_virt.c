@@ -115,6 +115,14 @@ static const NoahVirtModel noah_virt_models[] = {
         .panel_width  = 800,   /* 800x480 panel, vendor native mode */
         .panel_height = 480,
     },
+    {
+        .name         = "np1380",
+        .compatible   = "noah,np1380",
+        .desc         = "Noah NP1380",
+        .panel_width  = 320,   /* 320x240 panel (PT035TN01), vendor native
+                                * mode - OpenNoah wiki NP1380-Hardware.md */
+        .panel_height = 240,
+    },
 };
 
 static const NoahVirtModel *noah_virt_model_lookup(const char *name)
