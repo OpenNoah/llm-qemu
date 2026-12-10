@@ -202,14 +202,24 @@ enum {
  * KSEG0, where 0x80000000+x maps to physical x. The relocatable kernel
  * ELF carries KSEG0-style paddrs (0x80100000); load_elf() translates
  * them with cpu_mips_kseg0_to_phys() into this window.
+ *
+ * The MMIO device window sits at NOAH_VIRT_MMIO_BASE, above the maximum
+ * supported RAM size: RAM occupies physical 0x0..ram_size, so a device
+ * address inside the RAM range is shadowed by the RAM subregion (the old
+ * 0x10000000 window only worked for -m <= 256M; from -m 384M up the guest
+ * lost its console entirely). -m values reaching the window are rejected
+ * in noah_virt_mach_init().
  */
+#define NOAH_VIRT_MMIO_BASE 0x40000000   /* 1 GiB = maximum -m */
+
 static const MemMapEntry noah_virt_memmap[] = {
     [NOAH_VIRT_RAM]    = { 0x00000000,          0 }, /* size = ram_size */
     /* serial-mm region is 8 << regshift = 0x20 bytes with regshift 2 */
-    [NOAH_VIRT_UART]   = { 0x10000000,         0x20 },
-    [NOAH_VIRT_RTC]    = { 0x10001000,       0x1000 },
-    [NOAH_VIRT_OHCI]   = { 0x10002000,       0x1000 },
-    [NOAH_VIRT_VIRTIO] = { 0x10010000, 0x200 * NOAH_VIRT_VIRTIO_SLOTS },
+    [NOAH_VIRT_UART]   = { NOAH_VIRT_MMIO_BASE,           0x20 },
+    [NOAH_VIRT_RTC]    = { NOAH_VIRT_MMIO_BASE + 0x1000, 0x1000 },
+    [NOAH_VIRT_OHCI]   = { NOAH_VIRT_MMIO_BASE + 0x2000, 0x1000 },
+    [NOAH_VIRT_VIRTIO] = { NOAH_VIRT_MMIO_BASE + 0x10000,
+                           0x200 * NOAH_VIRT_VIRTIO_SLOTS },
 };
 
 struct NoahVirtState {
@@ -616,6 +626,11 @@ static void noah_virt_mach_init(MachineState *machine)
 
     if (machine->ram_size < 32 * MiB) {
         error_report("noah-virt: -m too small (minimum 32M)");
+        exit(1);
+    }
+    if (machine->ram_size > NOAH_VIRT_MMIO_BASE) {
+        error_report("noah-virt: -m too large (device MMIO window starts at "
+                     "0x%x; maximum -m is 1G)", NOAH_VIRT_MMIO_BASE);
         exit(1);
     }
 
