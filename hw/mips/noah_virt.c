@@ -1,5 +1,7 @@
 /*
- * noah-virt: product machine for the NP1500/NP1501 "Noah" QPE devices.
+ * noah-virt: product machine for the Noah "QPE" devices. The model is
+ * selected with -machine model=np1500 (default) | np6800 — per-model
+ * parameters in the table below (PLAN.md §5.3).
  *
  * Runs the vendor QPE desktop directly on a minimal mainline kernel
  * (MIPS_GENERIC_KERNEL, UHI DTB handoff) under stock QEMU device models
@@ -82,24 +84,78 @@ typedef struct NoahVirtState NoahVirtState;
 DECLARE_INSTANCE_CHECKER(NoahVirtState, NOAH_VIRT, TYPE_NOAH_VIRT)
 
 /*
- * Per-model parameters (PLAN.md §5.3). NP1500/NP1501 share panel and RAM;
- * NP1501 differs only in storage (NAND), which the product path does not
- * emulate. Adding NP2150/NP6800/NP7000 later = new table entries (800x480
- * panels per the OpenNoah wiki NP*-Hardware pages) plus a machine property.
+ * Per-model parameters (PLAN.md §5.3), selected with -machine model=<name>.
+ * NP1500/NP1501 share panel and RAM (NP1501 differs only in storage —
+ * NAND, which the product path does not emulate). NP6800/NP6800+ share
+ * the 800x480 RGB565 panel and 64 MiB SDRAM (OpenNoah wiki
+ * NP6800+-Hardware.md; the vendor tree is the same for both). Adding
+ * NP2150/NP7000 later = new table entries (panels per the OpenNoah wiki
+ * NP*-Hardware pages).
  */
 typedef struct NoahVirtModel {
+    const char *name;        /* -machine model= value */
     const char *compatible;
     const char *desc;
     uint32_t panel_width;
     uint32_t panel_height;
 } NoahVirtModel;
 
-static const NoahVirtModel noah_virt_model = {
-    .compatible   = "noah,np1500",
-    .desc         = "Noah NP1500/NP1501",
-    .panel_width  = 320,   /* 3.5" panel, vendor native mode */
-    .panel_height = 480,
+static const NoahVirtModel noah_virt_models[] = {
+    {
+        .name         = "np1500",
+        .compatible   = "noah,np1500",
+        .desc         = "Noah NP1500/NP1501",
+        .panel_width  = 320,   /* 3.5" panel, vendor native mode */
+        .panel_height = 480,
+    },
+    {
+        .name         = "np6800",
+        .compatible   = "noah,np6800",
+        .desc         = "Noah NP6800/NP6800+",
+        .panel_width  = 800,   /* 800x480 panel, vendor native mode */
+        .panel_height = 480,
+    },
 };
+
+static const NoahVirtModel *noah_virt_model_lookup(const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < G_N_ELEMENTS(noah_virt_models); i++) {
+        if (!strcmp(name, noah_virt_models[i].name)) {
+            return &noah_virt_models[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Machine type with a -machine model= property (xilinx_zynq.c boot-mode
+ * pattern): the setter validates the name against the table above and
+ * stores it for noah_virt_mach_init(); the default keeps the previous
+ * single-model behavior (np1500).
+ */
+#define TYPE_NOAH_VIRT_MACHINE MACHINE_TYPE_NAME("noah-virt")
+typedef struct NoahVirtMachineState NoahVirtMachineState;
+DECLARE_INSTANCE_CHECKER(NoahVirtMachineState, NOAH_VIRT_MACHINE,
+                         TYPE_NOAH_VIRT_MACHINE)
+
+struct NoahVirtMachineState {
+    MachineState parent_obj;
+    char *model_name;         /* -machine model=; NULL until set */
+};
+
+static void noah_virt_set_model(Object *obj, const char *name, Error **errp)
+{
+    NoahVirtMachineState *nm = NOAH_VIRT_MACHINE(obj);
+
+    if (!noah_virt_model_lookup(name)) {
+        error_setg(errp, "noah-virt: unknown model '%s'", name);
+        return;
+    }
+    g_free(nm->model_name);
+    nm->model_name = g_strdup(name);
+}
 
 /* CPU reference clock; see the CPU note in the file header. */
 #define NOAH_VIRT_CLOCK_HZ 500000000
@@ -538,6 +594,8 @@ static void noah_virt_mach_init(MachineState *machine)
     USBBus *usb_bus;
     DeviceState *dev;
     NoahVirtState *s;
+    NoahVirtMachineState *nm;
+    const NoahVirtModel *model;
     Clock *cpuclk;
     MIPSCPU *cpu;
     int i;
@@ -547,7 +605,14 @@ static void noah_virt_mach_init(MachineState *machine)
 
     s = NOAH_VIRT(dev);
     s->mach = machine;
-    s->model = &noah_virt_model;
+    nm = NOAH_VIRT_MACHINE(machine);
+    model = noah_virt_model_lookup(nm->model_name ? : "np1500");
+    if (!model) {
+        /* unreachable: the property setter validates user input */
+        error_report("noah-virt: unknown model '%s'", nm->model_name);
+        exit(1);
+    }
+    s->model = model;
 
     if (machine->ram_size < 32 * MiB) {
         error_report("noah-virt: -m too small (minimum 32M)");
@@ -619,9 +684,12 @@ static void noah_virt_mach_init(MachineState *machine)
     }
 }
 
-static void noah_virt_machine_class_init(MachineClass *mc)
+static void noah_virt_machine_class_init(ObjectClass *oc, const void *data)
 {
-    mc->desc = "Noah NP1500/NP1501 QPE device (noah-virt product machine)";
+    MachineClass *mc = MACHINE_CLASS(oc);
+    ObjectProperty *prop;
+
+    mc->desc = "Noah QPE device (noah-virt product machine)";
     mc->init = noah_virt_mach_init;
     mc->default_ram_size = 64 * MiB;
     mc->default_ram_id = "noah_virt.ram";
@@ -633,6 +701,12 @@ static void noah_virt_machine_class_init(MachineClass *mc)
      * The product kernel is built R1-baseline to match.
      */
     mc->default_cpu_type = MIPS_CPU_TYPE_NAME("NoahVirt");
+
+    prop = object_class_property_add_str(oc, "model", NULL,
+                                         noah_virt_set_model);
+    object_class_property_set_description(oc, "model",
+                                          "Noah model (default np1500)");
+    object_property_set_default_str(prop, "np1500");
 }
 
 static const TypeInfo noah_virt_info = {
@@ -641,10 +715,16 @@ static const TypeInfo noah_virt_info = {
     .instance_size = sizeof(NoahVirtState),
 };
 
+static const TypeInfo noah_virt_machine_info = {
+    .name          = TYPE_NOAH_VIRT_MACHINE,
+    .parent        = TYPE_MACHINE,
+    .class_init    = noah_virt_machine_class_init,
+    .instance_size = sizeof(NoahVirtMachineState),
+};
+
 static void noah_virt_register_types(void)
 {
     type_register_static(&noah_virt_info);
+    type_register_static(&noah_virt_machine_info);
 }
 type_init(noah_virt_register_types)
-
-DEFINE_MACHINE("noah-virt", noah_virt_machine_class_init)
