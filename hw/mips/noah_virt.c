@@ -30,18 +30,22 @@
  * entry (loongson3_virt -kernel pattern). Kernel side: head.S saves
  * fw_arg0-3; get_fdt()/plat_get_fdt() pick the DTB up from fw_arg1.
  *
- * CPU: the vendor JZ4740 is a 4Kc-class XBurst — MIPS32 R1, no FPU — and
+ * CPU: the vendor JZ4740 is a 4Kc-class core — MIPS32 R1, no FPU — and
  * the product kernel is built R1-baseline to match (CONFIG_CPU_MIPS32_R1).
- * The machine therefore defaults to -cpu XBurstR1: generic MIPS32 R1 plus
- * the Ingenic extensions (ASE_MXU, 32 TLB entries, Ingenic PRid 0x1ed0024f)
- * that the stock 4Kc model lacks; JZ4740/JZ4750/JZ4755 defs are available
- * for exact per-model PRid. o32 soft-float userspace ABI is identical
- * either way, and an R1 kernel also runs on R2-class CPUs (-cpu 24Kc etc.).
- * QEMU counts CP0 Count at clock/CCRes (CCRes=2 for XBurstR1 and 4Kc alike)
- * and the generic kernel divides the DT CPU-node clock by 2 (non-20KC/25KF)
- * — both sides agree (250 MHz at the default 500 MHz clock). The CP0
- * compare timer is raised on IP7 (IntCtl.IPTI resets to 7), matching the
- * kernel's R1 CP0_LEGACY_COMPARE_IRQ expectation.
+ * The machine defaults to -cpu NoahVirt: a 4Kc-class core with the Ingenic
+ * additions (ASE_MXU, 32-entry TLB) but carrying the 4Kc PRid, so mainline
+ * kernels probe it via the CPU_4KC path where decode_configs() keeps
+ * MIPS_CPU_COUNTER and the CP0 compare timer works. Ingenic PRids
+ * (JZ4740/JZ4750/JZ4755/XBurstR1 defs) reach cpu_probe_ingenic(), which
+ * unconditionally clears the counter (an XBurst-silicon assumption) and
+ * leaves a mainline kernel without any timer there. o32 soft-float
+ * userspace ABI is identical either way, and an R1 kernel also runs on
+ * R2-class CPUs (-cpu 24Kc etc.).
+ * QEMU counts CP0 Count at clock/CCRes (CCRes=2 for NoahVirt and 4Kc
+ * alike) and the generic kernel divides the DT CPU-node clock by 2
+ * (non-20KC/25KF) — both sides agree (250 MHz at the default 500 MHz
+ * clock). The CP0 compare timer is raised on IP7 (IntCtl.IPTI resets to
+ * 7), matching the kernel's R1 CP0_LEGACY_COMPARE_IRQ expectation.
  */
 
 #include "qemu/osdep.h"
@@ -622,8 +626,13 @@ static void noah_virt_machine_class_init(MachineClass *mc)
     mc->default_ram_size = 64 * MiB;
     mc->default_ram_id = "noah_virt.ram";
     mc->max_cpus = 1;
-    /* Generic MIPS32 R1 + Ingenic MXU (no FPU, 32 TLB entries); kernel R1-baseline */
-    mc->default_cpu_type = MIPS_CPU_TYPE_NAME("XBurstR1");
+    /*
+     * NoahVirt: 4Kc-class MIPS32 R1 + Ingenic MXU (no FPU, 32-entry TLB),
+     * carrying the 4Kc PRid so mainline kernels probe it via the
+     * CPU_4KC path with a working CP0 counter (see target/mips/cpu-defs).
+     * The product kernel is built R1-baseline to match.
+     */
+    mc->default_cpu_type = MIPS_CPU_TYPE_NAME("NoahVirt");
 }
 
 static const TypeInfo noah_virt_info = {

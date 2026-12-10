@@ -199,6 +199,38 @@ const mips_def_t mips_defs[] =
         .mmu_type = MMU_TYPE_R4000,
     },
     {
+        .name = "NoahVirt",
+        /*
+         * noah-virt product CPU: 4Kc-class MIPS32 R1 + Ingenic MXU, no
+         * FPU, 32-entry TLB (Config1.MMU=31, as on real Ingenic silicon),
+         * CCRes=2 - but carrying the 4Kc PRid so the mainline kernel
+         * probes it via the well-tested CPU_4KC path, where
+         * decode_configs() keeps MIPS_CPU_COUNTER and the CP0 compare
+         * timer works. Ingenic PRids (COMP 0x13/0xd0/0xd1/0xe1) reach
+         * cpu_probe_ingenic(), which unconditionally clears the counter
+         * ("XBurst does not implement the CP0 counter") - an assumption
+         * about real XBurst silicon that leaves a mainline kernel with
+         * no CP0 timer (and no boot) on those CPUs.
+         */
+        .CP0_PRid = 0x00018000,
+        .CP0_Config0 = MIPS_CONFIG0 | (MMU_TYPE_R4000 << CP0C0_MT),
+        .CP0_Config1 = MIPS_CONFIG1 | (31 << CP0C1_MMU) |
+                       (0 << CP0C1_IS) | (3 << CP0C1_IL) | (1 << CP0C1_IA) |
+                       (0 << CP0C1_DS) | (3 << CP0C1_DL) | (1 << CP0C1_DA) |
+                       (0 << CP0C1_CA),
+        .CP0_Config2 = MIPS_CONFIG2,
+        .CP0_Config3 = MIPS_CONFIG3,
+        .CP0_LLAddr_rw_bitmask = 0,
+        .CP0_LLAddr_shift = 4,
+        .SYNCI_Step = 32,
+        .CCRes = 2,
+        .CP0_Status_rw_bitmask = 0x1278FF17,
+        .SEGBITS = 32,
+        .PABITS = 32,
+        .insn_flags = CPU_MIPS32R1 | ASE_MXU,
+        .mmu_type = MMU_TYPE_R4000,
+    },
+    {
         .name = "4KEmR1",
         .CP0_PRid = 0x00018500,
         .CP0_Config0 = MIPS_CONFIG0 | (MMU_TYPE_FMT << CP0C0_MT),
