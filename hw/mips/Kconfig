@@ -97,13 +97,16 @@ config NOAH_VIRT
     default y
     depends on MIPS && !TARGET_BIG_ENDIAN
     select SERIAL_MM          # 16550 MMIO console UART
-    select FW_CFG_MIPS        # MIPS fw_cfg arch key helpers
-    select FW_CFG_DMA         # fw_cfg DMA interface + ramfb scanout
     select DEVICE_TREE        # libfdt: QEMU-generated DTB (boston pattern)
-    select VIRTIO_MMIO        # non-PCI virtio transport
-    select VIRTIO_BLK         # rootfs (ext2 + qcow2 overlay)
+    select VIRTIO_MMIO        # non-PCI virtio transport (rootfs/audio/net)
+    select VIRTIO_BLK         # rootfs (ext2/ext4 + qcow2 overlay)
     select VIRTIO_NET         # networking
     select VIRTIO_SND         # audio (virtio-mmio transport)
     select USB_OHCI_SYSBUS    # sysbus OHCI for usb-kbd/usb-tablet input
     select GOLDFISH_RTC       # RTC: google,goldfish-rtc (mainline rtc-goldfish)
-    select PL110              # pl111 video fallback (16 bpp RGB565)
+    # No fw_cfg/ramfb: the stock ramfb device only gets its etc/ramfb
+    # config from firmware (no firmware-less in-tree user), so the machine
+    # owns the framebuffer console directly (simple-framebuffer DT node).
+    # No PL110: mainline has no fbdev pl111 driver any more (DRM-only,
+    # drivers/gpu/drm/pl111) — the whole DRM stack is out of scope for the
+    # 2008 fbdev userspace (PLAN.md decision 6 rationale).

@@ -1,0 +1,641 @@
+/*
+ * noah-virt: product machine for the NP1500/NP1501 "Noah" QPE devices.
+ *
+ * Runs the vendor QPE desktop directly on a minimal mainline kernel
+ * (MIPS_GENERIC_KERNEL, UHI DTB handoff) under stock QEMU device models
+ * only — see ~/qemu-virt/PLAN.md.
+ *
+ * Device set (all stock models, no SoC-specific code):
+ *   - serial-mm 16550 console UART    (DT: ns16550a; guest: 8250/serial-of)
+ *   - CPU pin interrupts              (DT: mti,cpu-interrupt-controller;
+ *                                      guest: irq-mips-cpu / cpuintc)
+ *   - CP0 compare timer               (no DT node; generic kernel derives
+ *                                      mips_hpt_frequency from the CPU node
+ *                                      clock — fixed-clock provider below)
+ *   - goldfish RTC                    (DT: google,goldfish-rtc)
+ *   - sysbus OHCI + usb-kbd/tablet    (DT: generic-ohci)
+ *   - virtio-mmio x3: rootfs blk / audio / net (DT: virtio,mmio)
+ *   - machine-owned framebuffer scanout over a carved-out RAM region
+ *     (DT: simple-framebuffer + reserved-memory; guest: simplefb → /dev/fb0)
+ *
+ * Video note: the stock ramfb device cannot be used here — its display
+ * surface is only created when firmware writes the "etc/ramfb" fw_cfg file
+ * (no firmware-less in-tree user exists), and mainline has no fbdev pl111
+ * driver any more (DRM-only). Instead the machine owns a QEMU console over
+ * the framebuffer RAM with the PLAN.md §5.2 shadow-diff refresh (~30 Hz),
+ * which is functionally the ramfb design with the refresh built in.
+ *
+ * Boot: UHI boot protocol (PLAN.md decision 4). On reset the CPU is started
+ * with a0 = -2, a1 = DTB (KSEG0 virtual address), a2 = a3 = 0, PC = kernel
+ * entry (loongson3_virt -kernel pattern). Kernel side: head.S saves
+ * fw_arg0-3; get_fdt()/plat_get_fdt() pick the DTB up from fw_arg1.
+ *
+ * CPU: the vendor JZ4740 is a 4Kc-class XBurst — MIPS32 R1, no FPU — and
+ * the product kernel is built R1-baseline to match (CONFIG_CPU_MIPS32_R1).
+ * The machine therefore defaults to -cpu XBurstR1: generic MIPS32 R1 plus
+ * the Ingenic extensions (ASE_MXU, 32 TLB entries, Ingenic PRid 0x1ed0024f)
+ * that the stock 4Kc model lacks; JZ4740/JZ4750/JZ4755 defs are available
+ * for exact per-model PRid. o32 soft-float userspace ABI is identical
+ * either way, and an R1 kernel also runs on R2-class CPUs (-cpu 24Kc etc.).
+ * QEMU counts CP0 Count at clock/CCRes (CCRes=2 for XBurstR1 and 4Kc alike)
+ * and the generic kernel divides the DT CPU-node clock by 2 (non-20KC/25KF)
+ * — both sides agree (250 MHz at the default 500 MHz clock). The CP0
+ * compare timer is raised on IP7 (IntCtl.IPTI resets to 7), matching the
+ * kernel's R1 CP0_LEGACY_COMPARE_IRQ expectation.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/guest-random.h"
+#include "qemu/timer.h"
+#include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "target/mips/cpu.h"
+#include "hw/core/boards.h"
+#include "hw/core/clock.h"
+#include "hw/core/irq.h"
+#include "hw/core/loader.h"
+#include "hw/core/sysbus.h"
+#include "hw/char/serial-mm.h"
+#include "hw/mips/mips.h"
+#include "hw/rtc/goldfish_rtc.h"
+#include "hw/usb/hcd-ohci.h"
+#include "hw/usb/usb.h"
+#include "qom/object.h"
+#include "system/device_tree.h"
+#include "system/physmem.h"
+#include "system/qtest.h"
+#include "system/reset.h"
+#include "system/system.h"
+#include "ui/console.h"
+#include "ui/surface.h"
+#include "elf.h"
+
+#include <libfdt.h>
+
+#define TYPE_NOAH_VIRT "noah-virt"
+typedef struct NoahVirtState NoahVirtState;
+DECLARE_INSTANCE_CHECKER(NoahVirtState, NOAH_VIRT, TYPE_NOAH_VIRT)
+
+/*
+ * Per-model parameters (PLAN.md §5.3). NP1500/NP1501 share panel and RAM;
+ * NP1501 differs only in storage (NAND), which the product path does not
+ * emulate. Adding NP2150/NP6800/NP7000 later = new table entries (800x480
+ * panels per the OpenNoah wiki NP*-Hardware pages) plus a machine property.
+ */
+typedef struct NoahVirtModel {
+    const char *compatible;
+    const char *desc;
+    uint32_t panel_width;
+    uint32_t panel_height;
+} NoahVirtModel;
+
+static const NoahVirtModel noah_virt_model = {
+    .compatible   = "noah,np1500",
+    .desc         = "Noah NP1500/NP1501",
+    .panel_width  = 320,   /* 3.5" panel, vendor native mode */
+    .panel_height = 480,
+};
+
+/* CPU reference clock; see the CPU note in the file header. */
+#define NOAH_VIRT_CLOCK_HZ 500000000
+
+/*
+ * 16550 clock the guest 8250 driver assumes (DT clock-frequency property;
+ * without it 8250_of demands a clocks provider). QEMU serial timing is
+ * baud-independent; both sides are kept consistent anyway.
+ */
+#define NOAH_VIRT_UART_BAUD_BASE 1843200
+#define NOAH_VIRT_UART_BAUD      115200
+
+/*
+ * cpuintc pins (IP0-IP7), one device per pin. IP7 is reserved for the CP0
+ * compare timer (the kernel's weak get_c0_compare_int() defaults to it).
+ * IP0/IP1 are the software-interrupt pins and are safe as device IRQs on
+ * this product kernel: UP, non-MT CPU (4Kc/24Kc class), and
+ * CONFIG_GENERIC_IRQ_IPI disabled — the cpuintc driver maps IP0-7 uniformly
+ * on non-MT CPUs and plat_irq_dispatch never diverts to a NULL IPI domain.
+ */
+#define NOAH_VIRT_IRQ_UART    2
+#define NOAH_VIRT_IRQ_RTC     3
+#define NOAH_VIRT_IRQ_OHCI    4
+#define NOAH_VIRT_IRQ_VIRTIO0 5   /* slot 0: rootfs (virtio-blk) */
+#define NOAH_VIRT_IRQ_VIRTIO1 6   /* slot 1: audio  (virtio-snd) */
+#define NOAH_VIRT_IRQ_VIRTIO2 0   /* slot 2: network (virtio-net, SW0 pin) */
+
+#define NOAH_VIRT_VIRTIO_SLOTS 3
+#define NOAH_VIRT_VIRTIO_SIZE  0x200   /* per-slot MMIO window (arm/virt) */
+#define NOAH_VIRT_FB_ALIGN     (64 * KiB)
+#define NOAH_VIRT_DTB_ALIGN    (64 * KiB)
+#define NOAH_VIRT_FB_REFRESH_MS 33     /* ~30 Hz shadow-diff refresh */
+
+enum {
+    NOAH_VIRT_RAM,
+    NOAH_VIRT_UART,
+    NOAH_VIRT_RTC,
+    NOAH_VIRT_OHCI,
+    NOAH_VIRT_VIRTIO,
+};
+
+/*
+ * RAM lives at physical 0x0 (classic MIPS layout): the kernel runs in
+ * KSEG0, where 0x80000000+x maps to physical x. The relocatable kernel
+ * ELF carries KSEG0-style paddrs (0x80100000); load_elf() translates
+ * them with cpu_mips_kseg0_to_phys() into this window.
+ */
+static const MemMapEntry noah_virt_memmap[] = {
+    [NOAH_VIRT_RAM]    = { 0x00000000,          0 }, /* size = ram_size */
+    /* serial-mm region is 8 << regshift = 0x20 bytes with regshift 2 */
+    [NOAH_VIRT_UART]   = { 0x10000000,         0x20 },
+    [NOAH_VIRT_RTC]    = { 0x10001000,       0x1000 },
+    [NOAH_VIRT_OHCI]   = { 0x10002000,       0x1000 },
+    [NOAH_VIRT_VIRTIO] = { 0x10010000, 0x200 * NOAH_VIRT_VIRTIO_SLOTS },
+};
+
+struct NoahVirtState {
+    SysBusDevice parent_obj;
+
+    MachineState *mach;
+    MIPSCPU *cpu;
+    const NoahVirtModel *model;
+
+    bool kernel_loaded;
+    hwaddr kernel_entry;
+    hwaddr fdt_vaddr;   /* KSEG0 virtual address handed over via UHI a1 */
+
+    /* machine-owned framebuffer scanout (ramfb equivalent) */
+    QemuConsole *fb_con;
+    hwaddr fb_paddr;
+    hwaddr fb_size;       /* reserved carve-out (aligned) */
+    hwaddr fb_scan_size;  /* stride * (height - 1) + width * 2 */
+    uint32_t fb_width, fb_height, fb_stride;
+    void *fb_mapped;      /* host mapping of the guest framebuffer RAM */
+    uint8_t *fb_shadow;
+    QEMUTimer *fb_timer;
+};
+
+/* ------------------------------------------------------------------ */
+/* Framebuffer scanout: shadow-diff refresh (PLAN.md §5.2)             */
+
+static bool noah_virt_fb_update(NoahVirtState *s)
+{
+    if (memcmp(s->fb_mapped, s->fb_shadow, s->fb_scan_size) == 0) {
+        return true; /* unchanged: skip the display update */
+    }
+    memcpy(s->fb_shadow, s->fb_mapped, s->fb_scan_size);
+    qemu_console_update_full(s->fb_con);
+    return true;
+}
+
+static bool noah_virt_fb_gfx_update(void *opaque)
+{
+    return noah_virt_fb_update(opaque);
+}
+
+static const GraphicHwOps noah_virt_fb_ops = {
+    .gfx_update = noah_virt_fb_gfx_update,
+};
+
+static void noah_virt_fb_timer(void *opaque)
+{
+    NoahVirtState *s = opaque;
+
+    noah_virt_fb_update(s);
+    timer_mod(s->fb_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + NOAH_VIRT_FB_REFRESH_MS);
+}
+
+static void noah_virt_fb_init(NoahVirtState *s, DeviceState *owner)
+{
+    hwaddr mapsize = s->fb_size;
+    DisplaySurface *surface;
+
+    s->fb_mapped = physical_memory_map(s->fb_paddr, &mapsize, false);
+    if (!s->fb_mapped) {
+        error_report("noah-virt: unable to map framebuffer at 0x%" HWADDR_PRIx,
+                     s->fb_paddr);
+        exit(1);
+    }
+
+    s->fb_con = qemu_graphic_console_create(owner, 0, &noah_virt_fb_ops, s);
+    surface = qemu_create_displaysurface_from(s->fb_width, s->fb_height,
+                                              PIXMAN_r5g6b5, s->fb_stride,
+                                              s->fb_mapped);
+    qemu_console_set_surface(s->fb_con, surface);
+
+    s->fb_shadow = g_malloc0(s->fb_scan_size);
+    memcpy(s->fb_shadow, s->fb_mapped, s->fb_scan_size);
+
+    s->fb_timer = timer_new_ms(QEMU_CLOCK_REALTIME, noah_virt_fb_timer, s);
+    timer_mod(s->fb_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + NOAH_VIRT_FB_REFRESH_MS);
+}
+
+/* ------------------------------------------------------------------ */
+/* Reset: UHI kernel entry (loongson3_virt -kernel pattern)            */
+
+static void noah_virt_cpu_reset(void *opaque)
+{
+    NoahVirtState *s = opaque;
+    MIPSCPU *cpu = s->cpu;
+    CPUMIPSState *env = &cpu->env;
+
+    cpu_reset(CPU(cpu));
+
+    if (s->kernel_loaded) {
+        /*
+         * UHI boot protocol: a0/$4 = -2, a1/$5 = DTB virtual address,
+         * a2/$6 = a3/$7 = 0 (hw/mips/boston.c gen_firmware() equivalent).
+         */
+        env->CP0_Status &= ~((1 << CP0St_BEV) | (1 << CP0St_ERL));
+        env->active_tc.gpr[4] = (target_ulong)(int32_t)-2;
+        env->active_tc.gpr[5] = (target_ulong)s->fdt_vaddr;
+        env->active_tc.gpr[6] = 0;
+        env->active_tc.gpr[7] = 0;
+        env->active_tc.PC = (target_ulong)s->kernel_entry;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Device tree (boston.c / riscv virt.c / arm virt.c patterns)         */
+
+static void noah_virt_create_fdt(NoahVirtState *s, void *fdt)
+{
+    static const int virtio_irqs[NOAH_VIRT_VIRTIO_SLOTS] = {
+        NOAH_VIRT_IRQ_VIRTIO0, NOAH_VIRT_IRQ_VIRTIO1, NOAH_VIRT_IRQ_VIRTIO2,
+    };
+    const MemMapEntry *memmap = noah_virt_memmap;
+    MachineState *ms = s->mach;
+    const NoahVirtModel *model = s->model;
+    hwaddr ram_base = memmap[NOAH_VIRT_RAM].base;
+    uint32_t intc_ph, uart_ph, clkc_ph, fb_res_ph;
+    char *name;
+    int i;
+
+    intc_ph = qemu_fdt_alloc_phandle(fdt);
+    uart_ph = qemu_fdt_alloc_phandle(fdt);
+    clkc_ph = qemu_fdt_alloc_phandle(fdt);
+    fb_res_ph = qemu_fdt_alloc_phandle(fdt);
+
+    qemu_fdt_setprop_string(fdt, "/", "model", model->desc);
+    qemu_fdt_setprop_string(fdt, "/", "compatible", model->compatible);
+    qemu_fdt_setprop_cell(fdt, "/", "#address-cells", 1);
+    qemu_fdt_setprop_cell(fdt, "/", "#size-cells", 1);
+
+    /* cpus: the generic kernel's plat_time_init() reads the CPU-node clock
+     * to derive mips_hpt_frequency (CP0 compare timer). */
+    qemu_fdt_add_subnode(fdt, "/cpus");
+    qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 1);
+    qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);
+    name = g_strdup_printf("/cpus/cpu@0");
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_string(fdt, name, "device_type", "cpu");
+    qemu_fdt_setprop_cell(fdt, name, "reg", 0);
+    qemu_fdt_setprop_cell(fdt, name, "clocks", clkc_ph);
+    g_free(name);
+
+    /* fixed-clock provider for the CPU node */
+    qemu_fdt_add_subnode(fdt, "/clkc");
+    qemu_fdt_setprop_string(fdt, "/clkc", "compatible", "fixed-clock");
+    qemu_fdt_setprop_cell(fdt, "/clkc", "#clock-cells", 0);
+    qemu_fdt_setprop_cell(fdt, "/clkc", "clock-frequency", NOAH_VIRT_CLOCK_HZ);
+    qemu_fdt_setprop_string(fdt, "/clkc", "clock-output-names", "cpu-clock");
+    qemu_fdt_setprop_cell(fdt, "/clkc", "phandle", clkc_ph);
+
+    /* CPU interrupt controller: CP0 Cause IP0-IP7 pins via mips_int.c */
+    qemu_fdt_add_subnode(fdt, "/interrupt-controller");
+    qemu_fdt_setprop(fdt, "/interrupt-controller", "interrupt-controller",
+                     NULL, 0);
+    qemu_fdt_setprop_cell(fdt, "/interrupt-controller", "#address-cells", 0);
+    qemu_fdt_setprop_cell(fdt, "/interrupt-controller", "#interrupt-cells", 1);
+    qemu_fdt_setprop_string(fdt, "/interrupt-controller", "compatible",
+                            "mti,cpu-interrupt-controller");
+    qemu_fdt_setprop_cell(fdt, "/interrupt-controller", "phandle", intc_ph);
+
+    /* memory: full RAM; the framebuffer carve-out is reserved below */
+    name = g_strdup_printf("/memory@%" HWADDR_PRIx, ram_base);
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_string(fdt, name, "device_type", "memory");
+    qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                                 1, ram_base, 1, ms->ram_size);
+    g_free(name);
+
+    /* reserved-memory: framebuffer carve-out at the top of RAM. The OF
+     * core reserves it (early_init_fdt_scan_reserved_mem) and simplefb
+     * binds it via the memory-region property. */
+    qemu_fdt_add_subnode(fdt, "/reserved-memory");
+    qemu_fdt_setprop_cell(fdt, "/reserved-memory", "#address-cells", 1);
+    qemu_fdt_setprop_cell(fdt, "/reserved-memory", "#size-cells", 1);
+    qemu_fdt_setprop(fdt, "/reserved-memory", "ranges", NULL, 0);
+    name = g_strdup_printf("/reserved-memory/framebuffer@%" HWADDR_PRIx,
+                           s->fb_paddr);
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                                 1, s->fb_paddr, 1, s->fb_size);
+    qemu_fdt_setprop_cell(fdt, name, "phandle", fb_res_ph);
+    g_free(name);
+
+    /* chosen: stdout + simple-framebuffer node (binding: subnode of
+     * /chosen, named framebuffer@<address>) */
+    qemu_fdt_add_subnode(fdt, "/chosen");
+    qemu_fdt_setprop_string(fdt, "/chosen", "stdout-path",
+                            "serial0:115200");
+    name = g_strdup_printf("/chosen/framebuffer@%" HWADDR_PRIx, s->fb_paddr);
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_string(fdt, name, "compatible", "simple-framebuffer");
+    qemu_fdt_setprop_cell(fdt, name, "width", s->fb_width);
+    qemu_fdt_setprop_cell(fdt, name, "height", s->fb_height);
+    qemu_fdt_setprop_cell(fdt, name, "stride", s->fb_stride);
+    qemu_fdt_setprop_string(fdt, name, "format", "r5g6b5");
+    qemu_fdt_setprop_cell(fdt, name, "memory-region", fb_res_ph);
+    g_free(name);
+
+    /* aliases */
+    qemu_fdt_add_subnode(fdt, "/aliases");
+    qemu_fdt_setprop_cell(fdt, "/aliases", "serial0", uart_ph);
+
+    /* soc: simple-bus with identity ranges (boston pattern) */
+    qemu_fdt_add_subnode(fdt, "/soc");
+    qemu_fdt_setprop_string(fdt, "/soc", "compatible", "simple-bus");
+    qemu_fdt_setprop_cell(fdt, "/soc", "#address-cells", 1);
+    qemu_fdt_setprop_cell(fdt, "/soc", "#size-cells", 1);
+    qemu_fdt_setprop(fdt, "/soc", "ranges", NULL, 0);
+
+    /* console UART (serial-mm 16550) */
+    name = g_strdup_printf("/soc/uart@%" HWADDR_PRIx, memmap[NOAH_VIRT_UART].base);
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_string(fdt, name, "compatible", "ns16550a");
+    qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                                 1, memmap[NOAH_VIRT_UART].base,
+                                 1, memmap[NOAH_VIRT_UART].size);
+    qemu_fdt_setprop_cell(fdt, name, "reg-shift", 2);
+    qemu_fdt_setprop_cell(fdt, name, "clock-frequency", NOAH_VIRT_UART_BAUD_BASE);
+    qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", intc_ph);
+    qemu_fdt_setprop_cell(fdt, name, "interrupts", NOAH_VIRT_IRQ_UART);
+    qemu_fdt_setprop_cell(fdt, name, "phandle", uart_ph);
+    g_free(name);
+
+    /* goldfish RTC */
+    name = g_strdup_printf("/soc/rtc@%" HWADDR_PRIx, memmap[NOAH_VIRT_RTC].base);
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_string(fdt, name, "compatible", "google,goldfish-rtc");
+    qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                                 1, memmap[NOAH_VIRT_RTC].base,
+                                 1, memmap[NOAH_VIRT_RTC].size);
+    qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", intc_ph);
+    qemu_fdt_setprop_cell(fdt, name, "interrupts", NOAH_VIRT_IRQ_RTC);
+    g_free(name);
+
+    /* sysbus OHCI (usb-kbd/usb-tablet are created by the machine) */
+    name = g_strdup_printf("/soc/usb@%" HWADDR_PRIx, memmap[NOAH_VIRT_OHCI].base);
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_string(fdt, name, "compatible", "generic-ohci");
+    qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                                 1, memmap[NOAH_VIRT_OHCI].base,
+                                 1, memmap[NOAH_VIRT_OHCI].size);
+    qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", intc_ph);
+    qemu_fdt_setprop_cell(fdt, name, "interrupts", NOAH_VIRT_IRQ_OHCI);
+    g_free(name);
+
+    /* virtio-mmio transports: attach guest devices with
+     * -device virtio-blk-device / virtio-snd-device / virtio-net-device */
+    for (i = 0; i < NOAH_VIRT_VIRTIO_SLOTS; i++) {
+        hwaddr addr = memmap[NOAH_VIRT_VIRTIO].base
+                    + i * NOAH_VIRT_VIRTIO_SIZE;
+
+        name = g_strdup_printf("/soc/virtio_mmio@%" HWADDR_PRIx, addr);
+        qemu_fdt_add_subnode(fdt, name);
+        qemu_fdt_setprop_string(fdt, name, "compatible", "virtio,mmio");
+        qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                                     1, addr, 1, NOAH_VIRT_VIRTIO_SIZE);
+        qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", intc_ph);
+        qemu_fdt_setprop_cell(fdt, name, "interrupts", virtio_irqs[i]);
+        g_free(name);
+    }
+}
+
+static void noah_virt_fdt_fixups(NoahVirtState *s, void *fdt)
+{
+    const char *cmdline;
+    uint8_t rng_seed[32];
+    int err;
+
+    /* bootargs: -append wins; default gives the kernel its console */
+    cmdline = (s->mach->kernel_cmdline && s->mach->kernel_cmdline[0])
+            ? s->mach->kernel_cmdline
+            : "console=ttyS0,115200";
+    err = qemu_fdt_setprop_string(fdt, "/chosen", "bootargs", cmdline);
+    if (err < 0) {
+        error_report("noah-virt: couldn't set /chosen/bootargs");
+        exit(1);
+    }
+
+    /* boot entropy (boston pattern) */
+    qemu_guest_getrandom_nofail(rng_seed, sizeof(rng_seed));
+    qemu_fdt_setprop(fdt, "/chosen", "rng-seed", rng_seed, sizeof(rng_seed));
+}
+
+/* ------------------------------------------------------------------ */
+/* Kernel + DTB loading (boston.c pattern)                             */
+
+static void noah_virt_load_kernel(NoahVirtState *s, MachineState *machine)
+{
+    uint64_t kernel_entry, kernel_high;
+    ssize_t kernel_size;
+    const void *fdt_orig;
+    void *fdt;
+    hwaddr dtb_paddr, dtb_vaddr;
+    int fdt_orig_size, err;
+    size_t fdt_sz;
+
+    kernel_size = load_elf(machine->kernel_filename, NULL,
+                           cpu_mips_kseg0_to_phys, NULL,
+                           &kernel_entry, NULL, &kernel_high,
+                           NULL, ELFDATA2LSB, EM_MIPS, 1, 0);
+    if (kernel_size < 0) {
+        error_report("noah-virt: unable to load kernel image '%s'",
+                     machine->kernel_filename);
+        exit(1);
+    }
+    s->kernel_entry = kernel_entry;
+    s->kernel_loaded = true;
+
+    /* DTB just above the kernel; the OF core reserves it at boot
+     * (early_init_dt... memblock_reserve(initial_boot_params)). */
+    dtb_paddr = QEMU_ALIGN_UP(kernel_high, NOAH_VIRT_DTB_ALIGN);
+    dtb_vaddr = cpu_mips_phys_to_kseg0(NULL, dtb_paddr);
+    s->fdt_vaddr = dtb_vaddr;
+
+    fdt_orig = create_device_tree(&fdt_orig_size);
+    if (!fdt_orig) {
+        error_report("noah-virt: create_device_tree() failed");
+        exit(1);
+    }
+
+    fdt_sz = fdt_totalsize(fdt_orig) * 2;
+    fdt = g_malloc0(fdt_sz);
+    err = fdt_open_into(fdt_orig, fdt, fdt_sz);
+    if (err) {
+        error_report("noah-virt: unable to open FDT");
+        exit(1);
+    }
+
+    noah_virt_create_fdt(s, fdt);
+    noah_virt_fdt_fixups(s, fdt);
+
+    /* optional initrd, placed after the DTB, below the framebuffer */
+    if (machine->initrd_filename) {
+        hwaddr initrd_paddr = QEMU_ALIGN_UP(dtb_paddr + fdt_totalsize(fdt),
+                                       INITRD_PAGE_SIZE);
+        hwaddr initrd_max = s->fb_paddr - initrd_paddr;
+        long initrd_size;
+
+        if (initrd_max <= 0) {
+            error_report("noah-virt: no room for initrd below the framebuffer");
+            exit(1);
+        }
+        initrd_size = load_image_targphys(machine->initrd_filename,
+                                          initrd_paddr, initrd_max, NULL);
+        if (initrd_size < 0) {
+            error_report("noah-virt: unable to load initrd '%s'",
+                         machine->initrd_filename);
+            exit(1);
+        }
+        /* the generic OF core reads linux,initrd-start/end from /chosen */
+        qemu_fdt_setprop_cell(fdt, "/chosen", "linux,initrd-start",
+                              initrd_paddr);
+        qemu_fdt_setprop_cell(fdt, "/chosen", "linux,initrd-end",
+                              initrd_paddr + initrd_size);
+    }
+
+    if (dtb_paddr + fdt_totalsize(fdt) > s->fb_paddr) {
+        error_report("noah-virt: kernel + DTB do not fit below the framebuffer"
+                     " (use a larger -m)");
+        exit(1);
+    }
+
+    fdt = g_realloc(fdt, fdt_totalsize(fdt));
+    rom_add_blob_fixed("dtb", fdt, fdt_totalsize(fdt), dtb_paddr);
+    qemu_register_reset_nosnapshotload(qemu_fdt_randomize_seeds,
+                                       rom_ptr(dtb_paddr, fdt_totalsize(fdt)));
+    machine->fdt = fdt;
+}
+
+/* ------------------------------------------------------------------ */
+/* Machine                                                             */
+
+static void noah_virt_mach_init(MachineState *machine)
+{
+    static const int virtio_irqs[NOAH_VIRT_VIRTIO_SLOTS] = {
+        NOAH_VIRT_IRQ_VIRTIO0, NOAH_VIRT_IRQ_VIRTIO1, NOAH_VIRT_IRQ_VIRTIO2,
+    };
+    const MemMapEntry *memmap = noah_virt_memmap;
+    MemoryRegion *sys_mem = get_system_memory();
+    USBBus *usb_bus;
+    DeviceState *dev;
+    NoahVirtState *s;
+    Clock *cpuclk;
+    MIPSCPU *cpu;
+    int i;
+
+    dev = qdev_new(TYPE_NOAH_VIRT);
+    sysbus_realize(SYS_BUS_DEVICE(dev), &error_fatal);
+
+    s = NOAH_VIRT(dev);
+    s->mach = machine;
+    s->model = &noah_virt_model;
+
+    if (machine->ram_size < 32 * MiB) {
+        error_report("noah-virt: -m too small (minimum 32M)");
+        exit(1);
+    }
+
+    /* RAM at physical 0x0 (KSEG0 0x80000000+x aliases it) */
+    memory_region_add_subregion(sys_mem, memmap[NOAH_VIRT_RAM].base,
+                                machine->ram);
+
+    /* CPU: single core, no CPS (cpuintc machine) */
+    cpuclk = clock_new(OBJECT(machine), "cpu-refclk");
+    clock_set_hz(cpuclk, NOAH_VIRT_CLOCK_HZ);
+    cpu = mips_cpu_create_with_clock(machine->cpu_type, cpuclk, false);
+    cpu_mips_irq_init_cpu(cpu);
+    cpu_mips_clock_init(cpu);
+    s->cpu = cpu;
+    qemu_register_reset(noah_virt_cpu_reset, s);
+
+    /* framebuffer carve-out at the top of RAM (PLAN.md §5.1) */
+    s->fb_width = s->model->panel_width;
+    s->fb_height = s->model->panel_height;
+    s->fb_stride = s->fb_width * 2; /* RGB565 */
+    s->fb_scan_size = (hwaddr)s->fb_stride * (s->fb_height - 1)
+                    + (hwaddr)s->fb_width * 2;
+    s->fb_size = QEMU_ALIGN_UP(s->fb_scan_size, NOAH_VIRT_FB_ALIGN);
+    if (s->fb_size > machine->ram_size / 4) {
+        error_report("noah-virt: framebuffer carve-out too large for -m");
+        exit(1);
+    }
+    s->fb_paddr = memmap[NOAH_VIRT_RAM].base + machine->ram_size - s->fb_size;
+
+    /* console UART */
+    serial_mm_init(sys_mem, memmap[NOAH_VIRT_UART].base, 2,
+                   cpu->env.irq[NOAH_VIRT_IRQ_UART], NOAH_VIRT_UART_BAUD_BASE,
+                   serial_hd(0), DEVICE_LITTLE_ENDIAN);
+
+    /* goldfish RTC */
+    sysbus_create_simple(TYPE_GOLDFISH_RTC, memmap[NOAH_VIRT_RTC].base,
+                         cpu->env.irq[NOAH_VIRT_IRQ_RTC]);
+
+    /* sysbus OHCI + keyboard/tablet (auto-attach point for extra USB
+     * devices, e.g. -device usb-storage) */
+    sysbus_create_simple(TYPE_SYSBUS_OHCI, memmap[NOAH_VIRT_OHCI].base,
+                         cpu->env.irq[NOAH_VIRT_IRQ_OHCI]);
+    usb_bus = USB_BUS(object_resolve_type_unambiguous(TYPE_USB_BUS,
+                                                      &error_fatal));
+    usb_create_simple(usb_bus, "usb-kbd");
+    usb_create_simple(usb_bus, "usb-tablet");
+
+    /* virtio-mmio transports (arm/virt pattern): guest devices attach via
+     * -device virtio-blk-device / virtio-snd-device / virtio-net-device */
+    for (i = 0; i < NOAH_VIRT_VIRTIO_SLOTS; i++) {
+        sysbus_create_simple("virtio-mmio",
+                             memmap[NOAH_VIRT_VIRTIO].base
+                                 + i * NOAH_VIRT_VIRTIO_SIZE,
+                             cpu->env.irq[virtio_irqs[i]]);
+    }
+
+    /* framebuffer console (must come after the RAM mapping) */
+    noah_virt_fb_init(s, dev);
+
+    /* kernel + QEMU-generated DTB (+ optional initrd), UHI handoff */
+    if (machine->kernel_filename) {
+        noah_virt_load_kernel(s, machine);
+    } else if (!qtest_enabled()) {
+        error_report("noah-virt: please provide a -kernel argument");
+        exit(1);
+    }
+}
+
+static void noah_virt_machine_class_init(MachineClass *mc)
+{
+    mc->desc = "Noah NP1500/NP1501 QPE device (noah-virt product machine)";
+    mc->init = noah_virt_mach_init;
+    mc->default_ram_size = 64 * MiB;
+    mc->default_ram_id = "noah_virt.ram";
+    mc->max_cpus = 1;
+    /* Generic MIPS32 R1 + Ingenic MXU (no FPU, 32 TLB entries); kernel R1-baseline */
+    mc->default_cpu_type = MIPS_CPU_TYPE_NAME("XBurstR1");
+}
+
+static const TypeInfo noah_virt_info = {
+    .name          = TYPE_NOAH_VIRT,
+    .parent        = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(NoahVirtState),
+};
+
+static void noah_virt_register_types(void)
+{
+    type_register_static(&noah_virt_info);
+}
+type_init(noah_virt_register_types)
+
+DEFINE_MACHINE("noah-virt", noah_virt_machine_class_init)
