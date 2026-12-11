@@ -1951,6 +1951,21 @@ if get_option('qt').auto() or have_system
       enable_cpp = true
       all_languages += ['cpp']
       cxx = meson.get_compiler('cpp')
+      # The -iquote project arguments near the top of this file were
+      # registered before 'cpp' joined all_languages (cpp is only
+      # enabled early for Windows/plugins builds), so the C++ compiler
+      # lacks the tree's quote-include paths. Repeat them for cpp so
+      # the Qt backend finds qapi/*.h and the usual headers.
+      add_project_arguments('-iquote', '.',
+                            '-iquote', meson.current_source_dir(),
+                            '-iquote', meson.current_source_dir() / 'include',
+                            language: 'cpp')
+      if fs.is_dir(host_include / host_arch)
+        add_project_arguments('-iquote', host_include / host_arch,
+                              language: 'cpp')
+      endif
+      add_project_arguments('-iquote', host_include / 'generic',
+                            language: 'cpp')
     elif get_option('qt').enabled()
       error('Qt support requires a C++ compiler')
     endif

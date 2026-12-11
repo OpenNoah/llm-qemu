@@ -217,7 +217,6 @@ void qt_bridge_fb_unlock(int idx)
 void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
 {
     struct qt_console *scon = &qt_consoles[idx];
-    QemuConsole *con = scon->con;
 
     if (qcode < 0) {
         return;
@@ -225,14 +224,17 @@ void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
 
     qkbd_state_key_event(scon->kbd, (QKeyCode)qcode, down);
 
-    if (QEMU_IS_TEXT_CONSOLE(con) && down) {
-        QemuTextConsole *s = QEMU_TEXT_CONSOLE(con);
-        if (qcode == Q_KEY_CODE_RET) {
-            qemu_text_console_put_keysym(s, '\n');
-        } else {
-            qemu_text_console_put_qcode(s, qcode, ctrl);
-        }
-    }
+    /*
+     * The upstream tree this backend was ported from also injected
+     * keys into QemuTextConsole via qemu_text_console_put_qcode();
+     * that helper was removed upstream ("no longer used") with no
+     * generic QKeyCode replacement, and this tree's machines expose
+     * graphic consoles only, so the text-console path is dropped.
+     * qkbd_state_key_event() above is the live path: it feeds the
+     * console's input handlers (e.g. usb-kbd) like every other
+     * frontend's keyboard. @ctrl is kept for signature stability.
+     */
+    (void)ctrl;
 }
 
 /*
@@ -419,9 +421,10 @@ static void qt_display_init(DisplayState *ds, DisplayOptions *o)
         scon->opts = o;
         qemu_mutex_init(&scon->lock);
         scon->kbd = qkbd_state_init(scon->con);
-        scon->dcl.ops = &qt_dcl_ops;
-        scon->dcl.con = scon->con;
-        register_displaychangelistener(&scon->dcl);
+        /* 11.1 renamed register_displaychangelistener() to this
+         * form; it assigns dcl->con/dcl->ops itself. */
+        qemu_console_register_listener(scon->con, &scon->dcl,
+                                       &qt_dcl_ops);
     }
 
     /* pump Qt events from the main loop (display + input, main thread) */
