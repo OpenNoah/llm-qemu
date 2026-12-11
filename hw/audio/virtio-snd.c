@@ -1172,6 +1172,8 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
             }
             if (!stream->active) {
                 /* Stream has stopped, so do not perform audio_be_write. */
+                fprintf(stderr, "VSNDDBG: discard tx buffer size=%zu\n",
+                        buffer->size);
                 return_tx_buffer(stream, buffer);
                 continue;
             }
@@ -1188,6 +1190,11 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
                                  stream->voice.out,
                                  buffer->data + buffer->offset,
                                  MIN(buffer->size, available));
+                {
+                    static unsigned long vsnddbg_w;
+                    if (vsnddbg_w < 20 || (vsnddbg_w++ % 200) == 0)
+                        fprintf(stderr, "VSNDDBG: be_write size=%zu\n", size);
+                }
                 assert(size <= MIN(buffer->size, available));
                 if (size == 0) {
                     /* break out of both loops */
