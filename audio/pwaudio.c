@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/timer.h"
 #include "qemu/module.h"
 #include "qemu/audio.h"
 #include "qemu/error-report.h"
@@ -87,6 +88,11 @@ stream_destroy(void *data)
 static void
 playback_on_process(void *data)
 {
+    static unsigned long pwt_n;
+    if (pwt_n < 60 || (pwt_n++ % 200) == 0)
+        fprintf(stderr, "PWTDBG: process t=%llu\n",
+                (unsigned long long)qemu_clock_get_ms(QEMU_CLOCK_HOST));
+
     PWVoice *v = data;
     void *p;
     struct pw_buffer *b;

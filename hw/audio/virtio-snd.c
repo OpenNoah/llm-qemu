@@ -16,6 +16,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/timer.h"
 #include "qemu/iov.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
@@ -908,6 +909,9 @@ static void virtio_snd_handle_tx_xfer(VirtIODevice *vdev, VirtQueue *vq)
             stream->latency_bytes += size;
 
             QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
+            fprintf(stderr, "VSNDDBG: txq t=%llu size=%zu active=%d\n",
+                    (unsigned long long)qemu_clock_get_ms(QEMU_CLOCK_HOST),
+                    buffer->size, stream->active);
         }
         continue;
 
@@ -992,6 +996,9 @@ static void virtio_snd_handle_rx_xfer(VirtIODevice *vdev, VirtQueue *vq)
             buffer->size = 0;
             buffer->offset = 0;
             QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
+            fprintf(stderr, "VSNDDBG: txq t=%llu size=%zu active=%d\n",
+                    (unsigned long long)qemu_clock_get_ms(QEMU_CLOCK_HOST),
+                    buffer->size, stream->active);
         }
         continue;
 
@@ -1163,6 +1170,15 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
     VirtIOSoundPCMStream *stream = data;
     VirtIOSoundPCMBuffer *buffer;
     size_t size;
+
+    {
+        static unsigned long vsnddbg_c;
+        if (vsnddbg_c < 60 || QSIMPLEQ_EMPTY(&stream->queue) == false
+            || (vsnddbg_c++ % 200) == 0)
+            fprintf(stderr, "VSNDDBG: out_cb t=%llu avail=%d qempty=%d\n",
+                    (unsigned long long)qemu_clock_get_ms(QEMU_CLOCK_HOST),
+                    available, QSIMPLEQ_EMPTY(&stream->queue));
+    }
 
     WITH_QEMU_LOCK_GUARD(&stream->queue_mutex) {
         while (!QSIMPLEQ_EMPTY(&stream->queue)) {
