@@ -524,7 +524,7 @@ QtKeypad::QtKeypad(int idx, QWidget *parent)
     add(2, 0, "返回", "", Q_KEY_CODE_ESC, /* row span */ 2);
     add(2, 1, "Z", "<", Q_KEY_CODE_Z);
     add(2, 2, "X", ">", Q_KEY_CODE_X);
-    add(2, 3, "C", "/", Q_KEY_CODE_C);
+    add(2, 3, "C", "*", Q_KEY_CODE_C);
     add(2, 4, "V", "?", Q_KEY_CODE_V);
     add(2, 5, "B", ":", Q_KEY_CODE_B);
     add(2, 6, "N", ";", Q_KEY_CODE_N);
@@ -632,28 +632,25 @@ QWidget *qt_keypad_top_keys(int idx, QWidget *parent)
 }
 
 /*
- * The device's dedicated pin keys (np1501/keymap.yaml pin-0..3, the
- * machine's pin-out connections give each one's meaning): the power
- * button (pin 0, f12 — a press/release like the physical button) and
- * three inverted state toggles: the machine pulls the pins high at
- * boot (the guest sees the USB port connected, charging done and the
- * SD card inserted), so they start lit (armed) and the lit state
- * tracks the pin's HIGH level — one click sends the pin's other edge
- * and holds it between clicks. USB port (pin 2, f10: 1 = connected),
- * Charging (pin 1, f9: 1 = done), SD card (pin 3, f11: 1 =
- * inserted). A column widget for the display window's grid (top of
- * the D-pad column, below the management row).
+ * The device's dedicated-pin key (np1501/keymap.yaml pin-0): the
+ * power button (f12 — a press/release like the physical button).
+ * The other dedicated pins (pin-1..3: charging done, USB connected,
+ * SD inserted) are status inputs on the hardware, not keys, so they
+ * get no keycaps here; a column widget for the display window's grid
+ * (top of the D-pad column, below the management row).
  */
 QWidget *qt_keypad_pin_keys(int idx, QWidget *parent)
 {
     struct PinKey { const char *label; int qcode; bool toggle, invert,
                         armed; };
+    /*
+     * Only the Power button is a real key on the device (pin 0, f12).
+     * The USB-port/charging/SD-card pins (f10/f9/f11) are status
+     * inputs on the hardware, not keys — no keycaps for them here;
+     * the full-sim matrix keeps their map entries for host injection.
+     */
     static const PinKey pin_keys[] = {
-        { "Power",    Q_KEY_CODE_F12, false, false, false },
-        { "USB port", Q_KEY_CODE_F10, true,  true,  true  },
-        /* "Charging" abbreviated: the keycap is only 60 px wide */
-        { "ChrgDone", Q_KEY_CODE_F9,  true,  true,  true  },
-        { "SD card",  Q_KEY_CODE_F11, true,  true,  true  },
+        { "Power", Q_KEY_CODE_F12, false, false, false },
     };
     QWidget *col = new QWidget(parent);
     QVBoxLayout *box = new QVBoxLayout(col);
@@ -676,7 +673,7 @@ QWidget *qt_keypad_pin_keys(int idx, QWidget *parent)
 void qt_keypad_column_set_keymap_view(QWidget *col, bool on)
 {
     /*
-     * The column's children are the four keycaps (and its layout).
+     * The column's children are the keycaps (and its layout).
      * dynamic_cast, not findChildren<QtKeypadKey*>: the moc-free
      * build has no Q_OBJECT, so Qt's meta-object cast is out.
      */
