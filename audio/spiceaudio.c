@@ -162,6 +162,12 @@ static void line_out_enable(HWVoiceOut *hw, bool enable)
         if (out->active) {
             return;
         }
+        /* We deliberately skip playback_stop on disable (below) so
+         * short bursts (UI clicks) already queued in the spice ring
+         * reach the client; clear any stale server-side active state
+         * here instead, before starting (the server asserts
+         * !client->active on start). */
+        spice_server_playback_stop (&out->sin);
         out->active = 1;
         audio_rate_start(&out->rate);
         spice_server_playback_start (&out->sin);
@@ -175,7 +181,10 @@ static void line_out_enable(HWVoiceOut *hw, bool enable)
             spice_server_playback_put_samples (&out->sin, out->frame);
             out->frame = NULL;
         }
-        spice_server_playback_stop (&out->sin);
+        /* No playback_stop here: an immediate stop wipes the ring the
+         * click burst was just flushed into, before the client can
+         * play it. The channel stays active; the next enable(true)
+         * stops before starting. */
     }
 }
 
