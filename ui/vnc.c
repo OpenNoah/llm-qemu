@@ -2449,7 +2449,11 @@ static int protocol_client_msg(VncState *vs, uint8_t *data, size_t len)
         trace_vnc_msg_client_key_event(vs, vs->ioc,
                                        read_u8(data, 1),
                                        read_u32(data, 4));
-        key_event(vs, read_u8(data, 1), read_u32(data, 4));
+        /* RFB KeyEvent wire form (spec + noVNC/libvncclient):
+         * type@0, padding@1, key-down@2, padding@3, key(BE)@4.
+         * Reading the down flag from the padding byte (offset 1)
+         * made every key a release, so VNC clients could not type. */
+        key_event(vs, read_u8(data, 2), read_u32(data, 4));
         break;
     case VNC_MSG_CLIENT_POINTER_EVENT:
         if (len == 1)
