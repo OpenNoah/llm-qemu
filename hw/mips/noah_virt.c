@@ -700,10 +700,22 @@ static void noah_virt_mach_init(MachineState *machine)
     /* virtio-mmio transports (arm/virt pattern): guest devices attach via
      * -device virtio-blk-device / virtio-snd-device / virtio-net-device */
     for (i = 0; i < NOAH_VIRT_VIRTIO_SLOTS; i++) {
-        sysbus_create_simple("virtio-mmio",
-                             memmap[NOAH_VIRT_VIRTIO].base
-                                 + i * NOAH_VIRT_VIRTIO_SIZE,
-                             cpu->env.irq[virtio_irqs[i]]);
+        DeviceState *vmio;
+
+        /* force-legacy=false: expose the modern (virtio 1.x) mmio layout.
+         * The proxy defaults to force-legacy=true; the guest's modern
+         * virtio_snd driver refuses legacy devices ("device does not
+         * comply with spec version 1.x", probe -22) while virtio_blk
+         * accepts both. */
+        vmio = qdev_new("virtio-mmio");
+        object_property_set_bool(OBJECT(vmio), "force-legacy", false,
+                                 &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(vmio), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(vmio), 0,
+                        memmap[NOAH_VIRT_VIRTIO].base
+                            + i * NOAH_VIRT_VIRTIO_SIZE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(vmio), 0,
+                           cpu->env.irq[virtio_irqs[i]]);
     }
 
     /* framebuffer console (must come after the RAM mapping) */
