@@ -574,6 +574,15 @@ static void virtio_snd_handle_pcm_start_stop(VirtIOSound *s,
         }
         if (stream->info.direction == VIRTIO_SND_D_OUTPUT) {
             audio_be_set_active_out(s->audio_be, stream->voice.out, start);
+            if (start) {
+                /*
+                 * Short bursts (UI click ticks) submit their tx buffers
+                 * before PCM_START lands here (tx and ctl queues race);
+                 * push whatever is already queued into the backend now
+                 * instead of waiting for the next pull.
+                 */
+                virtio_snd_pcm_out_cb(stream, INT_MAX);
+            }
         } else {
             audio_be_set_active_in(s->audio_be, stream->voice.in, start);
         }
@@ -1187,11 +1196,13 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
                 return;
             }
             if (!stream->active) {
-                /* Stream has stopped, so do not perform audio_be_write. */
-                fprintf(stderr, "VSNDDBG: discard tx buffer size=%zu\n",
-                        buffer->size);
-                return_tx_buffer(stream, buffer);
-                continue;
+                /*
+                 * Stream not started (yet): HOLD the buffer instead of
+                 * discarding it, so data submitted before PCM_START
+                 * (the tx/ctl queue race) plays once the stream starts
+                 * instead of being lost and replayed late.
+                 */
+                return;
             }
             if (!buffer->populated) {
                 iov_to_buf(buffer->elem->out_sg,
