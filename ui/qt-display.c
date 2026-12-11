@@ -71,10 +71,61 @@ static bool qt_dpy_check_format(DisplayChangeListener *dcl,
                                 pixman_format_code_t format)
 {
     /*
-     * Pixels are copied verbatim into a QImage::Format_RGB32
-     * (0x00RRGGBB) buffer, so only accept that pixel layout.
+     * The cache is a QImage::Format_RGB32 (0x00RRGGBB) buffer: accept
+     * that layout verbatim plus the 16-bit r5g6b5 panel format the
+     * Noah machines scan out (expanded while copying, see
+     * qt_fb_copy_locked()).
      */
-    return format == PIXMAN_x8r8g8b8;
+    return format == PIXMAN_x8r8g8b8 || format == PIXMAN_r5g6b5;
+}
+
+/*
+ * Copy a (guest-coordinate) region of @surf into the RGB32 cache.
+ * The caller holds scon->lock. 4-byte surfaces are copied verbatim;
+ * 2-byte r5g6b5 is expanded per pixel:
+ *   R8 = R5 << 3, G8 = G6 << 2, B8 = B5 << 3  (into 0x00RRGGBB).
+ */
+static void qt_fb_copy_locked(struct qt_console *scon,
+                              DisplaySurface *surf,
+                              int x, int y, int w, int h)
+{
+    const uint8_t *src = surface_data(surf);
+    int stride = surface_stride(surf);
+    int end_y, r, c;
+
+    if (!scon->have_fb || w <= 0 || h <= 0) {
+        return;
+    }
+
+    end_y = MIN(y + h, scon->fb_h);
+    if (surface_bytes_per_pixel(surf) == 4) {
+        for (r = y; r < end_y; r++) {
+            int row_w = MIN(w, scon->fb_w - x);
+            if (row_w > 0) {
+                /*
+                 * fb is a uint32_t * so pointer arithmetic already
+                 * scales the pixel offset by 4 bytes; src is a uint8_t *
+                 * and needs the byte offset explicitly.
+                 */
+                memcpy(scon->fb + (size_t)r * scon->fb_w + x,
+                       src + (size_t)r * stride + (size_t)x * 4,
+                       (size_t)row_w * 4);
+            }
+        }
+    } else {
+        for (r = y; r < end_y; r++) {
+            const uint16_t *srow =
+                (const uint16_t *)(src + (size_t)r * stride);
+            int row_w = MIN(w, scon->fb_w - x);
+            for (c = 0; c < row_w; c++) {
+                uint32_t v = srow[x + c];
+                scon->fb[(size_t)r * scon->fb_w + x + c] =
+                    ((v & 0xf800u) << 8) |
+                    ((v & 0x07e0u) << 5) |
+                    ((v & 0x001fu) << 3);
+            }
+        }
+    }
 }
 
 static void qt_dpy_gfx_switch(DisplayChangeListener *dcl,
@@ -124,6 +175,13 @@ static void qt_dpy_gfx_switch(DisplayChangeListener *dcl,
         scon->fb_h = h;
         scon->have_fb = true;
     }
+    /*
+     * Prime the cache with the current surface contents: a console
+     * can register after the guest already painted (and the machine's
+     * shadow-diff refresh only reports *changes*), so without this
+     * the window would stay black until the next guest draw.
+     */
+    qt_fb_copy_locked(scon, new_surface, 0, 0, w, h);
     qemu_mutex_unlock(&scon->lock);
 
     ev = qt_bridge_event_new(QT_GUI_EVENT_SURFACE, scon->idx, w, h,
@@ -136,35 +194,14 @@ static void qt_dpy_gfx_update(DisplayChangeListener *dcl,
 {
     struct qt_console *scon = container_of(dcl, struct qt_console, dcl);
     DisplaySurface *surf = scon->surface;
-    uint8_t *src;
-    int stride;
     void *ev;
-    int end_y, r;
 
-    if (!surf || surface_bytes_per_pixel(surf) != 4) {
+    if (!surf) {
         return;
     }
 
-    src = surface_data(surf);
-    stride = surface_stride(surf);
-
     qemu_mutex_lock(&scon->lock);
-    if (scon->have_fb) {
-        end_y = MIN(y + h, scon->fb_h);
-        for (r = y; r < end_y; r++) {
-            int row_w = MIN(w, scon->fb_w - x);
-            if (row_w > 0) {
-                /*
-                 * fb is a uint32_t * so pointer arithmetic already
-                 * scales the pixel offset by 4 bytes; src is a uint8_t *
-                 * and needs the byte offset explicitly.
-                 */
-                memcpy(scon->fb + (size_t)r * scon->fb_w + x,
-                       src + (size_t)r * stride + (size_t)x * 4,
-                       (size_t)row_w * 4);
-            }
-        }
-    }
+    qt_fb_copy_locked(scon, surf, x, y, w, h);
     qemu_mutex_unlock(&scon->lock);
 
     /*
