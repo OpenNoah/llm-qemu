@@ -252,7 +252,7 @@ private:
     QtDpad *dpad;        /* the top-shell 4-directional key */
     QWidget *top_keys;   /* the top-shell C/A/B/G column */
     QtKeypadKey *exit_key;  /* the Exit QEMU management key */
-    QWidget *pin_keys;  /* the dedicated pin keys (Power + 3 toggles) */
+    QWidget *pin_keys;  /* the dedicated pin key column (Power) */
     QPushButton *keymap_btn;  /* the Key Map toggle button */
     bool keymap_view;  /* the Key Map toggle state (keycaps show qcodes) */
     QButtonGroup *scale_group;  /* the 1x..4x guest size buttons */
@@ -303,12 +303,12 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
       *   top: the QEMU-management row (host controls: Key Map,
       *         Exit QEMU — the window's former exit button, moved
       *         here);
-      *   middle (an HBox): the dedicated pin keys at the top of
+      *   middle (an HBox): the dedicated pin key at the top of
       *         the left column (qt_keypad_pin_keys(): Power —
-      *         the device's physical power button, pin 0/f12 —
-      *         plus the USB port / Charging / SD card state
-      *         toggles, pins 2/1/3, f10/f9/f11) with the
-      *         top-shell D-pad centered below it by stretches |
+      *         the device's physical power button, pin 0/f12;
+      *         the USB/charging/SD pins are status inputs on the
+      *         hardware, not keys) with the top-shell D-pad
+      *         centered below it by stretches |
       *         the guest image (all of the middle row's surplus
       *         space goes to it) | the 4 keys right of the screen
       *         (the device's C/A/B/G, printed
@@ -328,10 +328,9 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
     top_keys = qt_keypad_top_keys(idx, this);
 
     /*
-     * The device's dedicated pin keys (np1501/keymap.yaml
-     * pin-0..3): Power (press/release) below it the USB port /
-     * Charging / SD card state toggles — see qt_keypad_pin_keys()
-     * in qt-keypad.cpp for the wiring and each pin's meaning.
+     * The device's dedicated-pin key (np1501/keymap.yaml pin-0):
+     * Power (press/release) — see qt_keypad_pin_keys() in
+     * qt-keypad.cpp; the status pins get no keycaps.
      */
     pin_keys = qt_keypad_pin_keys(idx, this);
 
