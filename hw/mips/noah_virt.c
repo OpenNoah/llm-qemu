@@ -98,7 +98,29 @@ typedef struct NoahVirtModel {
     const char *desc;
     uint32_t panel_width;
     uint32_t panel_height;
+    pixman_format_code_t panel_format;  /* panel/LCDC pixel format */
 } NoahVirtModel;
+
+/*
+ * simple-framebuffer binding name ("format" property) and bytes per
+ * pixel for @fmt. The guest simplefb driver matches the DT string
+ * against its SIMPLEFB_FORMATS table, and the scanout surface is
+ * created with @fmt, so the two stay in sync from one place.
+ */
+static const char *noah_virt_dt_format(pixman_format_code_t fmt, int *bpp)
+{
+    switch (fmt) {
+    case PIXMAN_x8r8g8b8:    /* RGB888 panel (NP1500/NP1501) */
+        *bpp = 4;
+        return "x8r8g8b8";
+    case PIXMAN_r5g6b5:      /* RGB565 panel (NP6800/NP1380) */
+        *bpp = 2;
+        return "r5g6b5";
+    default:
+        *bpp = 0;
+        return NULL;
+    }
+}
 
 static const NoahVirtModel noah_virt_models[] = {
     {
@@ -107,6 +129,7 @@ static const NoahVirtModel noah_virt_models[] = {
         .desc         = "Noah NP1500/NP1501",
         .panel_width  = 320,   /* 3.5" panel, vendor native mode */
         .panel_height = 480,
+        .panel_format = PIXMAN_x8r8g8b8, /* RGB888 panel */
     },
     {
         .name         = "np6800",
@@ -114,6 +137,7 @@ static const NoahVirtModel noah_virt_models[] = {
         .desc         = "Noah NP6800/NP6800+",
         .panel_width  = 800,   /* 800x480 panel, vendor native mode */
         .panel_height = 480,
+        .panel_format = PIXMAN_r5g6b5, /* RGB565 per OpenNoah wiki */
     },
     {
         .name         = "np1380",
@@ -122,6 +146,7 @@ static const NoahVirtModel noah_virt_models[] = {
         .panel_width  = 320,   /* 320x240 panel (PT035TN01), vendor native
                                 * mode - OpenNoah wiki NP1380-Hardware.md */
         .panel_height = 240,
+        .panel_format = PIXMAN_r5g6b5, /* RGB565 until confirmed otherwise */
     },
     {
         .name         = "np1501",
@@ -133,6 +158,7 @@ static const NoahVirtModel noah_virt_models[] = {
                                 * the np1500 480-height panel does not fit
                                 * this image */
         .panel_height = 240,
+        .panel_format = PIXMAN_x8r8g8b8, /* RGB888 panel */
     },
 };
 
@@ -256,8 +282,10 @@ struct NoahVirtState {
     QemuConsole *fb_con;
     hwaddr fb_paddr;
     hwaddr fb_size;       /* reserved carve-out (aligned) */
-    hwaddr fb_scan_size;  /* stride * (height - 1) + width * 2 */
+    hwaddr fb_scan_size;  /* stride * (height - 1) + width * bpp */
     uint32_t fb_width, fb_height, fb_stride;
+    uint32_t fb_bpp;             /* bytes per pixel (panel format) */
+    const char *fb_dt_format;    /* simple-framebuffer "format" string */
     void *fb_mapped;      /* host mapping of the guest framebuffer RAM */
     uint8_t *fb_shadow;
     QEMUTimer *fb_timer;
@@ -308,8 +336,8 @@ static void noah_virt_fb_init(NoahVirtState *s, DeviceState *owner)
 
     s->fb_con = qemu_graphic_console_create(owner, 0, &noah_virt_fb_ops, s);
     surface = qemu_create_displaysurface_from(s->fb_width, s->fb_height,
-                                              PIXMAN_r5g6b5, s->fb_stride,
-                                              s->fb_mapped);
+                                              s->model->panel_format,
+                                              s->fb_stride, s->fb_mapped);
     qemu_console_set_surface(s->fb_con, surface);
 
     s->fb_shadow = g_malloc0(s->fb_scan_size);
@@ -435,7 +463,7 @@ static void noah_virt_create_fdt(NoahVirtState *s, void *fdt)
     qemu_fdt_setprop_cell(fdt, name, "width", s->fb_width);
     qemu_fdt_setprop_cell(fdt, name, "height", s->fb_height);
     qemu_fdt_setprop_cell(fdt, name, "stride", s->fb_stride);
-    qemu_fdt_setprop_string(fdt, name, "format", "r5g6b5");
+    qemu_fdt_setprop_string(fdt, name, "format", s->fb_dt_format);
     qemu_fdt_setprop_cell(fdt, name, "memory-region", fb_res_ph);
     g_free(name);
 
@@ -669,9 +697,19 @@ static void noah_virt_mach_init(MachineState *machine)
     /* framebuffer carve-out at the top of RAM (PLAN.md §5.1) */
     s->fb_width = s->model->panel_width;
     s->fb_height = s->model->panel_height;
-    s->fb_stride = s->fb_width * 2; /* RGB565 */
+    {
+        int bpp;
+        s->fb_dt_format = noah_virt_dt_format(s->model->panel_format, &bpp);
+        if (!s->fb_dt_format) {
+            error_report("noah-virt: model %s: unsupported panel format",
+                         s->model->name);
+            exit(1);
+        }
+        s->fb_bpp = bpp;
+    }
+    s->fb_stride = s->fb_width * s->fb_bpp;
     s->fb_scan_size = (hwaddr)s->fb_stride * (s->fb_height - 1)
-                    + (hwaddr)s->fb_width * 2;
+                    + (hwaddr)s->fb_width * s->fb_bpp;
     s->fb_size = QEMU_ALIGN_UP(s->fb_scan_size, NOAH_VIRT_FB_ALIGN);
     if (s->fb_size > machine->ram_size / 4) {
         error_report("noah-virt: framebuffer carve-out too large for -m");
