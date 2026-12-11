@@ -259,7 +259,19 @@ void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
         return;
     }
 
-    qkbd_state_key_event(scon->kbd, (QKeyCode)qcode, down);
+    /*
+     * 11.1's QKbdState is Linux-keycode based: it tracks modifiers in
+     * KEY_* codes and hands them to qemu_input_event_send_key_linux().
+     * The keypad and host-key tables speak QKeyCode (a different
+     * numbering: QKeyCode 'q' is 23, Linux KEY_Q is 16), so convert
+     * here — passing QKeyCode values straight through made the guest
+     * see the wrong character for nearly every key.
+     */
+    if (qcode >= (int)qemu_input_map_qcode_to_linux_len) {
+        return;
+    }
+    qkbd_state_key_event(scon->kbd,
+                         qemu_input_map_qcode_to_linux[qcode], down);
 
     /*
      * The upstream tree this backend was ported from also injected
