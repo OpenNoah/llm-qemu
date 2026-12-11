@@ -42,6 +42,9 @@
 #include "ui/input.h"
 #include "ui/kbd-state.h"
 
+#include <sys/socket.h>
+#include <sys/un.h>
+
 #include "qt-bridge.h"
 
 struct qt_console {
@@ -442,6 +445,152 @@ static void qt_display_early_init(DisplayOptions *o)
     assert(o->type == DISPLAY_TYPE_QT);
 }
 
+/* ------------------------------------------------------------------ */
+/* Bridge: debug input injection socket (QEMU_QT_INJECT=<path>)         */
+/*                                                                      */
+/* Debug-only: a unix socket with a line protocol so host-side tooling  */
+/* can inject touch and keyboard input without going through the host   */
+/* pointer/keyboard plumbing (flaky under an active RDP session, and    */
+/* coordinate-mapping through it is guesswork):                         */
+/*                                                                      */
+/*   K <qcode> <0|1>     key press/release (QKeyCode value)             */
+/*   M <gx> <gy>         pointer move to guest coordinates              */
+/*   T <gx> <gy> <0|1>   touch press/release at guest coordinates       */
+/*                                                                      */
+/* Dispatch runs on the main loop — the same thread and BQL context as  */
+/* the regular Qt input callbacks, so the bridge functions may be       */
+/* called directly.                                                      */
+
+static int qt_inject_listen_fd = -1;
+static int qt_inject_conn_fd = -1;
+static guint qt_inject_watch = 0;
+static char qt_inject_buf[512];
+static size_t qt_inject_len = 0;
+
+static void qt_inject_line(char *line)
+{
+    int idx = 0; /* the noah-virt machine has a single console */
+    int a, b, c;
+
+    fprintf(stderr, "QTINJDBG: line=%s\n", line);
+    switch (line[0]) {
+    case 'K':
+        if (sscanf(line, "K %d %d", &a, &b) == 2) {
+            qt_bridge_key(idx, a, b != 0, false);
+        }
+        break;
+    case 'M':
+        if (sscanf(line, "M %d %d", &a, &b) == 2) {
+            qt_bridge_move(idx, a, b, true, 0, 0);
+        }
+        break;
+    case 'T':
+        if (sscanf(line, "T %d %d %d", &a, &b, &c) == 3) {
+            qt_bridge_button(idx, INPUT_BUTTON_LEFT, c != 0, a, b, true);
+        }
+        break;
+    }
+}
+
+static gboolean qt_inject_io(GIOChannel *ch, GIOCondition cond, gpointer op)
+{
+    char rd[256];
+    ssize_t n;
+    char *nl;
+
+    (void)op;
+    if (cond & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) {
+        goto close;
+    }
+    n = g_io_channel_read_chars(ch, rd, sizeof(rd), NULL, NULL);
+    fprintf(stderr, "QTINJDBG: io n=%zd\n", n);
+    if (n < 0) {
+        goto close;
+    }
+    if (n == 0) {
+        goto close;
+    }
+    if (qt_inject_len + (size_t)n >= sizeof(qt_inject_buf)) {
+        qt_inject_len = 0;
+    }
+    memcpy(qt_inject_buf + qt_inject_len, rd, (size_t)n);
+    qt_inject_len += (size_t)n;
+    qt_inject_buf[qt_inject_len] = '\0';
+    for (char *p = qt_inject_buf; (nl = strchr(p, '\n')); p = nl + 1) {
+        *nl = '\0';
+        qt_inject_line(p);
+        qt_inject_len -= (size_t)(nl + 1 - qt_inject_buf);
+        memmove(qt_inject_buf, nl + 1, qt_inject_len + 1);
+    }
+    return TRUE;
+
+close:
+    if (qt_inject_watch) {
+        g_source_remove(qt_inject_watch);
+        qt_inject_watch = 0;
+    }
+    if (qt_inject_conn_fd >= 0) {
+        close(qt_inject_conn_fd);
+        qt_inject_conn_fd = -1;
+    }
+    qt_inject_len = 0;
+    return FALSE;
+}
+
+static gboolean qt_inject_accept(GIOChannel *src, GIOCondition cond, gpointer op)
+{
+    int fd;
+
+    (void)cond;
+    (void)op;
+    fprintf(stderr, "QTINJDBG: accept cond=%d\n", cond);
+    fd = accept(qt_inject_listen_fd, NULL, NULL);
+    if (fd < 0) {
+        return TRUE;
+    }
+    if (qt_inject_watch) {
+        g_source_remove(qt_inject_watch);
+    }
+    if (qt_inject_conn_fd >= 0) {
+        close(qt_inject_conn_fd);
+    }
+    qt_inject_conn_fd = fd;
+    qt_inject_len = 0;
+    qt_inject_watch = g_io_add_watch(g_io_channel_unix_new(fd),
+                                     G_IO_IN | G_IO_HUP | G_IO_ERR,
+                                     qt_inject_io, NULL);
+    return TRUE;
+}
+
+static void qt_inject_start(const char *path)
+{
+    struct sockaddr_un addr;
+    int fd;
+
+    fprintf(stderr, "QTINJDBG: start path=%s\n", path);
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        error_report("qt: inject socket: %s", g_strerror(errno));
+        return;
+    }
+    unlink(path);
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    g_strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        listen(fd, 4) < 0) {
+        error_report("qt: inject socket bind/listen: %s",
+                     g_strerror(errno));
+        close(fd);
+        return;
+    }
+    qt_inject_listen_fd = fd;
+    g_io_add_watch(g_io_channel_unix_new(fd), G_IO_IN, qt_inject_accept,
+                   NULL);
+    fprintf(stderr, "QTINJDBG: listening fd=%d\n", fd);
+}
+
 static void qt_display_init(DisplayState *ds, DisplayOptions *o)
 {
     int i;
@@ -479,6 +628,13 @@ static void qt_display_init(DisplayState *ds, DisplayOptions *o)
     /* pump Qt events from the main loop (display + input, main thread) */
     qt_pump_notifier.notify = qt_main_loop_poll;
     main_loop_poll_add_notifier(&qt_pump_notifier);
+
+    {
+        const char *inject = getenv("QEMU_QT_INJECT");
+        if (inject && *inject) {
+            qt_inject_start(inject);
+        }
+    }
 
     atexit(qt_display_cleanup);
 }
