@@ -123,6 +123,17 @@ static const NoahVirtModel noah_virt_models[] = {
                                 * mode - OpenNoah wiki NP1380-Hardware.md */
         .panel_height = 240,
     },
+    {
+        .name         = "np1501",
+        .compatible   = "noah,np1501",
+        .desc         = "Noah NP1501",
+        .panel_width  = 320,   /* the full-sim noah_np1501 machine and the
+                                * vendor np1501 userspace both lay out at
+                                * 320x240 (LCD select PT035TN01 family);
+                                * the np1500 480-height panel does not fit
+                                * this image */
+        .panel_height = 240,
+    },
 };
 
 static const NoahVirtModel *noah_virt_model_lookup(const char *name)
