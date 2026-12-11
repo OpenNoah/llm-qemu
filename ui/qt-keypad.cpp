@@ -514,7 +514,7 @@ QtKeypad::QtKeypad(int idx, QWidget *parent)
     add(1, 1, "S", "@", Q_KEY_CODE_S);
     add(1, 2, "D", "#", Q_KEY_CODE_D);
     add(1, 3, "F", "%", Q_KEY_CODE_F);
-    add(1, 4, "G", "'", Q_KEY_CODE_G);
+    add(1, 4, "G", ",", Q_KEY_CODE_G);
     add(1, 5, "H", ".", Q_KEY_CODE_H);
     add(1, 6, "J", "*", Q_KEY_CODE_J);
     add(1, 7, "K", "(", Q_KEY_CODE_K);
