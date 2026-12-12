@@ -918,9 +918,6 @@ static void virtio_snd_handle_tx_xfer(VirtIODevice *vdev, VirtQueue *vq)
             stream->latency_bytes += size;
 
             QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
-            fprintf(stderr, "VSNDDBG: txq t=%llu size=%zu active=%d\n",
-                    (unsigned long long)qemu_clock_get_ms(QEMU_CLOCK_HOST),
-                    buffer->size, stream->active);
         }
         continue;
 
@@ -1005,9 +1002,6 @@ static void virtio_snd_handle_rx_xfer(VirtIODevice *vdev, VirtQueue *vq)
             buffer->size = 0;
             buffer->offset = 0;
             QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
-            fprintf(stderr, "VSNDDBG: txq t=%llu size=%zu active=%d\n",
-                    (unsigned long long)qemu_clock_get_ms(QEMU_CLOCK_HOST),
-                    buffer->size, stream->active);
         }
         continue;
 
@@ -1180,15 +1174,6 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
     VirtIOSoundPCMBuffer *buffer;
     size_t size;
 
-    {
-        static unsigned long vsnddbg_c;
-        if (vsnddbg_c < 60 || QSIMPLEQ_EMPTY(&stream->queue) == false
-            || (vsnddbg_c++ % 200) == 0)
-            fprintf(stderr, "VSNDDBG: out_cb t=%llu avail=%d qempty=%d\n",
-                    (unsigned long long)qemu_clock_get_ms(QEMU_CLOCK_HOST),
-                    available, QSIMPLEQ_EMPTY(&stream->queue));
-    }
-
     WITH_QEMU_LOCK_GUARD(&stream->queue_mutex) {
         while (!QSIMPLEQ_EMPTY(&stream->queue)) {
             buffer = QSIMPLEQ_FIRST(&stream->queue);
@@ -1217,11 +1202,6 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
                                  stream->voice.out,
                                  buffer->data + buffer->offset,
                                  MIN(buffer->size, available));
-                {
-                    static unsigned long vsnddbg_w;
-                    if (vsnddbg_w < 20 || (vsnddbg_w++ % 200) == 0)
-                        fprintf(stderr, "VSNDDBG: be_write size=%zu\n", size);
-                }
                 assert(size <= MIN(buffer->size, available));
                 if (size == 0) {
                     /* break out of both loops */
