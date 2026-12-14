@@ -88,11 +88,6 @@ stream_destroy(void *data)
 static void
 playback_on_process(void *data)
 {
-    static unsigned long pwt_n;
-    if (pwt_n < 60 || (pwt_n++ % 200) == 0)
-        fprintf(stderr, "PWTDBG: process t=%llu\n",
-                (unsigned long long)qemu_clock_get_ms(QEMU_CLOCK_HOST));
-
     PWVoice *v = data;
     void *p;
     struct pw_buffer *b;
@@ -650,7 +645,22 @@ qpw_voice_set_enabled(AudioPw *c, PWVoice *v, bool enable)
 static void
 qpw_enable_out(HWVoiceOut *hw, bool enable)
 {
-    qpw_voice_set_enabled(AUDIO_PW(hw->s), &PW_VOICE_OUT(hw)->v, enable);
+    AudioPw *c = AUDIO_PW(hw->s);
+    PWVoice *v = &PW_VOICE_OUT(hw)->v;
+    uint32_t index;
+
+    pw_thread_loop_lock(c->thread_loop);
+    if (!enable) {
+        /*
+         * Drop what the guest had queued here: leaving it in the ring
+         * replays it at the next start, ahead of the new audio. The
+         * device-side stop does not flush this host-side buffer.
+         */
+        spa_ringbuffer_get_write_index(&v->ring, &index);
+        spa_ringbuffer_read_update(&v->ring, index);
+    }
+    pw_stream_set_active(v->stream, enable);
+    pw_thread_loop_unlock(c->thread_loop);
 }
 
 static void
