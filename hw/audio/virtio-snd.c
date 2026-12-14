@@ -891,7 +891,13 @@ static void virtio_snd_handle_tx_xfer(VirtIODevice *vdev, VirtQueue *vq)
             goto tx_err;
         }
         assert(iov_size(elem->out_sg, elem->out_num) >= msg_sz);
-        size = iov_size(elem->out_sg, elem->out_num) - msg_sz;
+        /*
+         * The payload is the first out sg behind the header; any
+         * further out sgs (a stray descriptor this guest's virtio
+         * stack appends) are not audio and must not reach the
+         * backend.
+         */
+        size = elem->out_sg[0].iov_len - msg_sz;
         stream_id = le32_to_cpu(hdr.stream_id);
 
         if (stream_id >= vsnd->snd_conf.streams
