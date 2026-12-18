@@ -97,9 +97,9 @@ DECLARE_INSTANCE_CHECKER(NoahVirtState, NOAH_VIRT, TYPE_NOAH_VIRT)
  * NP1500/NP1501 share panel and RAM (NP1501 differs only in storage —
  * NAND, which the product path does not emulate). NP6800/NP6800+ share
  * the 800x480 RGB565 panel and 64 MiB SDRAM (OpenNoah wiki
- * NP6800+-Hardware.md; the vendor tree is the same for both). Adding
- * NP2150/NP7000 later = new table entries (panels per the OpenNoah wiki
- * NP*-Hardware pages).
+ * NP6800+-Hardware.md; the vendor tree is the same for both). NP2150 =
+ * JZ4740 + 64 MiB + 480x272 panel at 32 bpp. Adding NP7000 etc. = new
+ * table entries (panels per the OpenNoah wiki NP*-Hardware pages).
  */
 typedef struct NoahVirtModel {
     const char *name;        /* -machine model= value */
@@ -176,6 +176,17 @@ static const NoahVirtModel noah_virt_models[] = {
                                 * this image */
         .panel_height = 240,
         .panel_format = PIXMAN_x8r8g8b8, /* RGB888 panel */
+    },
+    {
+        .name         = "np2150",
+        .compatible   = "noah,np2150",
+        .desc         = "Noah NP2150",
+        .panel_width  = 480,   /* 4.3" AT043TN24 (OpenNoah wiki
+                                * NP2150-Hardware.md) */
+        .panel_height = 272,
+        /* the vendor 2.6.24 kernel's jzlcd panel entry for it is
+         * 480x272 at 32 bpp (U-Boot also prints "The BPP is 32") */
+        .panel_format = PIXMAN_x8r8g8b8,
     },
 };
 
