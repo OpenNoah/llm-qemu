@@ -7,7 +7,8 @@
  * (MIPS_GENERIC_KERNEL, UHI DTB handoff) under stock QEMU device models
  * only — see ~/qemu-virt/PLAN.md.
  *
- * Device set (all stock models, no SoC-specific code):
+ * Device set (stock models, plus the one SoC block vendor software drives
+ * directly):
  *   - serial-mm 16550 console UART    (DT: ns16550a; guest: 8250/serial-of)
  *   - CPU pin interrupts              (DT: mti,cpu-interrupt-controller;
  *                                      guest: irq-mips-cpu / cpuintc)
@@ -20,6 +21,10 @@
  *   - virtio-mmio x3: rootfs blk / audio / net (DT: virtio,mmio)
  *   - machine-owned framebuffer scanout over a carved-out RAM region
  *     (DT: simple-framebuffer + reserved-memory; guest: simplefb → /dev/fb0)
+ *   - JZ4740 IPU at its SoC address 0x13080000 (DT: ingenic,jz4740-ipu;
+ *     guest: jz4740-imem → /proc/jz/imem). The vendor MPlayer maps the
+ *     registers and its frame buffers through /dev/mem and has the IPU
+ *     convert/scale each frame into the framebuffer.
  *
  * Video note: the stock ramfb device cannot be used here — its display
  * surface is only created when firmware writes the "etc/ramfb" fw_cfg file
@@ -65,6 +70,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "hw/char/serial-mm.h"
+#include "hw/display/jz4740_ipu.h"
 #include "hw/mips/mips.h"
 #include "hw/rtc/goldfish_rtc.h"
 #include "hw/usb/hcd-ohci.h"
@@ -254,6 +260,7 @@ enum {
     NOAH_VIRT_RTC,
     NOAH_VIRT_OHCI,
     NOAH_VIRT_VIRTIO,
+    NOAH_VIRT_IPU,
 };
 
 /*
@@ -279,6 +286,12 @@ static const MemMapEntry noah_virt_memmap[] = {
     [NOAH_VIRT_OHCI]   = { NOAH_VIRT_MMIO_BASE + 0x2000, 0x1000 },
     [NOAH_VIRT_VIRTIO] = { NOAH_VIRT_MMIO_BASE + 0x10000,
                            0x200 * NOAH_VIRT_VIRTIO_SLOTS },
+    /*
+     * JZ4740 IPU at its SoC address: the vendor MPlayer maps physical
+     * 0x13080000 through /dev/mem itself. It overlays RAM when -m is
+     * larger than that; the page is then left out of the DT memory node.
+     */
+    [NOAH_VIRT_IPU]    = { 0x13080000, JZ4740_IPU_MMIO_SIZE },
 };
 
 struct NoahVirtState {
@@ -443,12 +456,27 @@ static void noah_virt_create_fdt(NoahVirtState *s, void *fdt)
                             "mti,cpu-interrupt-controller");
     qemu_fdt_setprop_cell(fdt, "/interrupt-controller", "phandle", intc_ph);
 
-    /* memory: full RAM; the framebuffer carve-out is reserved below */
+    /* memory: full RAM, minus the IPU page if it overlays RAM; the
+     * framebuffer carve-out is reserved below */
     name = g_strdup_printf("/memory@%" HWADDR_PRIx, ram_base);
     qemu_fdt_add_subnode(fdt, name);
     qemu_fdt_setprop_string(fdt, name, "device_type", "memory");
-    qemu_fdt_setprop_sized_cells(fdt, name, "reg",
-                                 1, ram_base, 1, ms->ram_size);
+    if (memmap[NOAH_VIRT_IPU].base < ram_base + ms->ram_size) {
+        hwaddr ipu_end = memmap[NOAH_VIRT_IPU].base
+                       + memmap[NOAH_VIRT_IPU].size;
+
+        if (ipu_end < ram_base + ms->ram_size) {
+            qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                    1, ram_base, 1, memmap[NOAH_VIRT_IPU].base - ram_base,
+                    1, ipu_end, 1, ram_base + ms->ram_size - ipu_end);
+        } else {
+            qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                    1, ram_base, 1, memmap[NOAH_VIRT_IPU].base - ram_base);
+        }
+    } else {
+        qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                                     1, ram_base, 1, ms->ram_size);
+    }
     g_free(name);
 
     /* reserved-memory: framebuffer carve-out at the top of RAM. The OF
@@ -526,6 +554,15 @@ static void noah_virt_create_fdt(NoahVirtState *s, void *fdt)
                                  1, memmap[NOAH_VIRT_OHCI].size);
     qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", intc_ph);
     qemu_fdt_setprop_cell(fdt, name, "interrupts", NOAH_VIRT_IRQ_OHCI);
+    g_free(name);
+
+    /* JZ4740 IPU (no interrupt line: its user polls IPU_STATUS) */
+    name = g_strdup_printf("/soc/ipu@%" HWADDR_PRIx, memmap[NOAH_VIRT_IPU].base);
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_string(fdt, name, "compatible", "ingenic,jz4740-ipu");
+    qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                                 1, memmap[NOAH_VIRT_IPU].base,
+                                 1, memmap[NOAH_VIRT_IPU].size);
     g_free(name);
 
     /* virtio-mmio transports: attach guest devices with
@@ -732,6 +769,13 @@ static void noah_virt_mach_init(MachineState *machine)
         exit(1);
     }
     s->fb_paddr = memmap[NOAH_VIRT_RAM].base + machine->ram_size - s->fb_size;
+    if (s->fb_paddr < memmap[NOAH_VIRT_IPU].base + memmap[NOAH_VIRT_IPU].size &&
+        memmap[NOAH_VIRT_IPU].base < s->fb_paddr + s->fb_size) {
+        error_report("noah-virt: framebuffer carve-out overlaps the IPU at "
+                     "0x%" HWADDR_PRIx " (use a different -m)",
+                     memmap[NOAH_VIRT_IPU].base);
+        exit(1);
+    }
 
     /* console UART */
     serial_mm_init(sys_mem, memmap[NOAH_VIRT_UART].base, 2,
@@ -767,6 +811,16 @@ static void noah_virt_mach_init(MachineState *machine)
                             + i * NOAH_VIRT_VIRTIO_SIZE);
         sysbus_connect_irq(SYS_BUS_DEVICE(vmio), 0,
                            cpu->env.irq[virtio_irqs[i]]);
+    }
+
+    /* JZ4740 IPU, above RAM where -m reaches its address */
+    {
+        DeviceState *ipu = qdev_new(TYPE_JZ4740_IPU);
+
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(ipu), &error_fatal);
+        memory_region_add_subregion_overlap(sys_mem,
+                memmap[NOAH_VIRT_IPU].base,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(ipu), 0), 1);
     }
 
     /* framebuffer console (must come after the RAM mapping) */

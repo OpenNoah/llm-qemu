@@ -104,6 +104,7 @@ config NOAH_VIRT
     select VIRTIO_SND         # audio (virtio-mmio transport)
     select USB_OHCI_SYSBUS    # sysbus OHCI for usb-kbd/usb-tablet input
     select GOLDFISH_RTC       # RTC: google,goldfish-rtc (mainline rtc-goldfish)
+    select JZ4740_IPU         # vendor MPlayer drives the IPU via /dev/mem
     # No fw_cfg/ramfb: the stock ramfb device only gets its etc/ramfb
     # config from firmware (no firmware-less in-tree user), so the machine
     # owns the framebuffer console directly (simple-framebuffer DT node).
