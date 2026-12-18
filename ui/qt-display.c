@@ -502,7 +502,12 @@ static gboolean qt_inject_io(GIOChannel *ch, GIOCondition cond, gpointer op)
     if (cond & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) {
         goto close;
     }
-    n = g_io_channel_read_chars(ch, rd, sizeof(rd), NULL, NULL);
+    /*
+     * Plain read(): g_io_channel_read_chars() returns a GIOStatus, not
+     * a byte count, so every read looked like 1 byte and no line ever
+     * completed (the channel's UTF-8 buffering also held the data).
+     */
+    n = read(g_io_channel_unix_get_fd(ch), rd, sizeof(rd));
     fprintf(stderr, "QTINJDBG: io n=%zd\n", n);
     if (n < 0) {
         goto close;
@@ -516,9 +521,10 @@ static gboolean qt_inject_io(GIOChannel *ch, GIOCondition cond, gpointer op)
     memcpy(qt_inject_buf + qt_inject_len, rd, (size_t)n);
     qt_inject_len += (size_t)n;
     qt_inject_buf[qt_inject_len] = '\0';
-    for (char *p = qt_inject_buf; (nl = strchr(p, '\n')); p = nl + 1) {
+    /* the consumed line is moved out, so always rescan from the start */
+    while ((nl = strchr(qt_inject_buf, '\n'))) {
         *nl = '\0';
-        qt_inject_line(p);
+        qt_inject_line(qt_inject_buf);
         qt_inject_len -= (size_t)(nl + 1 - qt_inject_buf);
         memmove(qt_inject_buf, nl + 1, qt_inject_len + 1);
     }
