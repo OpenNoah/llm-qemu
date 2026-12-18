@@ -115,7 +115,15 @@ static const char *noah_virt_dt_format(pixman_format_code_t fmt, int *bpp)
     switch (fmt) {
     case PIXMAN_x8r8g8b8:    /* RGB888 panel (NP1500/NP1501) */
         *bpp = 4;
-        return "x8r8g8b8";
+        /*
+         * The scanout ignores the top byte, but the guest is told
+         * a8r8g8b8: the vendor jzlcd driver reports 32 bpp as 8/8/8 with
+         * transp at offset 24, length 8, and the vendor MPlayer's fbdev
+         * output sums the four lengths to pick its format. With
+         * x8r8g8b8 (transp length 0) it saw depth 24, chose bgr24 and
+         * drew 3-byte pixels into the 4-byte framebuffer.
+         */
+        return "a8r8g8b8";
     case PIXMAN_r5g6b5:      /* RGB565 panel (NP6800/NP1380) */
         *bpp = 2;
         return "r5g6b5";
