@@ -319,8 +319,9 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
       *   bottom (an HBox): the bottom-shell QWERTY block
       *         (QtKeypad), centered by stretches.
       *
-      * Every device key drives console 0 through the same
-      * qt_bridge_key() path as the host keyboard; the keycaps are
+      * Every device key drives console 0's device keypad through
+      * qt_bridge_keypad_key(), apart from the host keyboard's
+      * qt_bridge_key() path (the USB keyboard); the keycaps are
       * NoFocus children, so the guest frame keeps keyboard focus.
       */
     keypad = new QtKeypad(idx, this);

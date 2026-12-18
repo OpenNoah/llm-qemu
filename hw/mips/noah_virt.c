@@ -15,7 +15,8 @@
  *                                      mips_hpt_frequency from the CPU node
  *                                      clock — fixed-clock provider below)
  *   - goldfish RTC                    (DT: google,goldfish-rtc)
- *   - sysbus OHCI + usb-kbd/tablet    (DT: generic-ohci)
+ *   - sysbus OHCI + 2x usb-kbd/tablet (DT: generic-ohci; keypad +
+ *                                      USB keyboard, see below)
  *   - virtio-mmio x3: rootfs blk / audio / net (DT: virtio,mmio)
  *   - machine-owned framebuffer scanout over a carved-out RAM region
  *     (DT: simple-framebuffer + reserved-memory; guest: simplefb → /dev/fb0)
@@ -61,12 +62,14 @@
 #include "hw/core/clock.h"
 #include "hw/core/irq.h"
 #include "hw/core/loader.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "hw/char/serial-mm.h"
 #include "hw/mips/mips.h"
 #include "hw/rtc/goldfish_rtc.h"
 #include "hw/usb/hcd-ohci.h"
 #include "hw/usb/usb.h"
+#include "monitor/qdev.h"
 #include "qom/object.h"
 #include "system/device_tree.h"
 #include "system/physmem.h"
@@ -227,6 +230,9 @@ static void noah_virt_set_model(Object *obj, const char *name, Error **errp)
 #define NOAH_VIRT_IRQ_VIRTIO0 5   /* slot 0: rootfs (virtio-blk) */
 #define NOAH_VIRT_IRQ_VIRTIO1 6   /* slot 1: audio  (virtio-snd) */
 #define NOAH_VIRT_IRQ_VIRTIO2 0   /* slot 2: network (virtio-net, SW0 pin) */
+
+/* qdev id of the machine device that owns the framebuffer console */
+#define NOAH_VIRT_CONSOLE_ID  "noah-virt"
 
 #define NOAH_VIRT_VIRTIO_SLOTS 3
 #define NOAH_VIRT_VIRTIO_SIZE  0x200   /* per-slot MMIO window (arm/virt) */
@@ -658,6 +664,8 @@ static void noah_virt_mach_init(MachineState *machine)
     int i;
 
     dev = qdev_new(TYPE_NOAH_VIRT);
+    /* the id lets the USB keyboard bind to the console it owns (below) */
+    qdev_set_id(dev, g_strdup(NOAH_VIRT_CONSOLE_ID), &error_fatal);
     sysbus_realize(SYS_BUS_DEVICE(dev), &error_fatal);
 
     s = NOAH_VIRT(dev);
@@ -726,14 +734,11 @@ static void noah_virt_mach_init(MachineState *machine)
     sysbus_create_simple(TYPE_GOLDFISH_RTC, memmap[NOAH_VIRT_RTC].base,
                          cpu->env.irq[NOAH_VIRT_IRQ_RTC]);
 
-    /* sysbus OHCI + keyboard/tablet (auto-attach point for extra USB
-     * devices, e.g. -device usb-storage) */
+    /* sysbus OHCI (auto-attach point for extra USB devices, e.g.
+     * -device usb-storage); the keyboards/tablet attach after the
+     * framebuffer console exists */
     sysbus_create_simple(TYPE_SYSBUS_OHCI, memmap[NOAH_VIRT_OHCI].base,
                          cpu->env.irq[NOAH_VIRT_IRQ_OHCI]);
-    usb_bus = USB_BUS(object_resolve_type_unambiguous(TYPE_USB_BUS,
-                                                      &error_fatal));
-    usb_create_simple(usb_bus, "usb-kbd");
-    usb_create_simple(usb_bus, "usb-tablet");
 
     /* virtio-mmio transports (arm/virt pattern): guest devices attach via
      * -device virtio-blk-device / virtio-snd-device / virtio-net-device */
@@ -758,6 +763,33 @@ static void noah_virt_mach_init(MachineState *machine)
 
     /* framebuffer console (must come after the RAM mapping) */
     noah_virt_fb_init(s, dev);
+
+    /*
+     * Two keyboards, like a device with a USB keyboard plugged in. The
+     * vendor runOpie hands /dev/input/event0 to qte as the device
+     * keypad (QWS_KEYBOARD "TTY:", whose handler applies the keypad's
+     * Shift symbol layer: Shift+Q = 1, Shift+C = /) and the second
+     * "Handlers=kbd" device to its plain USB keyboard handler ("USB:",
+     * no remapping).
+     *  - the first usb-kbd is the keypad (event0). It is not bound to
+     *    a console, so it gets the input sent without one: the Qt
+     *    window's keypad buttons (qt_bridge_keypad_key()) and the
+     *    monitor's sendkey;
+     *  - the second is the USB keyboard (event1), bound to the
+     *    framebuffer console: the host keyboard of the Qt window and
+     *    VNC, which send with that console.
+     * The tablet follows (event2); it takes any console's pointer.
+     */
+    usb_bus = USB_BUS(object_resolve_type_unambiguous(TYPE_USB_BUS,
+                                                      &error_fatal));
+    usb_create_simple(usb_bus, "usb-kbd");
+    {
+        USBDevice *kbd = USB_DEVICE(qdev_new("usb-kbd"));
+
+        qdev_prop_set_string(DEVICE(kbd), "display", NOAH_VIRT_CONSOLE_ID);
+        usb_realize_and_unref(kbd, usb_bus, &error_fatal);
+    }
+    usb_create_simple(usb_bus, "usb-tablet");
 
     /* kernel + QEMU-generated DTB (+ optional initrd), UHI handoff */
     if (machine->kernel_filename) {

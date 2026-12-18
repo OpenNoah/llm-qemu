@@ -289,6 +289,24 @@ void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
     (void)ctrl;
 }
 
+void qt_bridge_keypad_key(int idx, int qcode, bool down)
+{
+    (void)idx;
+    if (qcode < 0 || qcode >= (int)qemu_input_map_qcode_to_linux_len) {
+        return;
+    }
+    /*
+     * Sent with no console, so the event reaches an input handler not
+     * bound to one: the Noah machines bind their USB keyboard to the
+     * console and leave the device keypad unbound (noah_virt.c). Not
+     * through a QKbdState: it forwards only for a graphic console, and
+     * the keycaps always send press/release pairs anyway.
+     */
+    qemu_input_event_send_key_linux(NULL,
+                                    qemu_input_map_qcode_to_linux[qcode],
+                                    down);
+}
+
 /*
  * The guest's input device decides whether pointer events are absolute
  * (e.g. the JZ4740 ADC touchscreen) or relative (a mouse). The sequence
@@ -453,7 +471,8 @@ static void qt_display_early_init(DisplayOptions *o)
 /* pointer/keyboard plumbing (flaky under an active RDP session, and    */
 /* coordinate-mapping through it is guesswork):                         */
 /*                                                                      */
-/*   K <qcode> <0|1>     key press/release (QKeyCode value)             */
+/*   K <qcode> <0|1>     host-keyboard key press/release (QKeyCode)     */
+/*   P <qcode> <0|1>     keypad key press/release, as the keypad buttons */
 /*   M <gx> <gy>         pointer move to guest coordinates              */
 /*   T <gx> <gy> <0|1>   touch press/release at guest coordinates       */
 /*                                                                      */
@@ -477,6 +496,11 @@ static void qt_inject_line(char *line)
     case 'K':
         if (sscanf(line, "K %d %d", &a, &b) == 2) {
             qt_bridge_key(idx, a, b != 0, false);
+        }
+        break;
+    case 'P':
+        if (sscanf(line, "P %d %d", &a, &b) == 2) {
+            qt_bridge_keypad_key(idx, a, b != 0);
         }
         break;
     case 'M':

@@ -7,10 +7,12 @@
  *
  *  - QtKeypadKey: one keycap. A QAbstractButton (NoFocus, no
  *    auto-repeat) whose pressed()/released() are wired to
- *    qt_bridge_key() — the same entry point the guest window's host
- *    keyboard uses (qt-guest-frame.cpp), so the event lands on the
- *    console's QKbdState and, for the Noah machines, on the
- *    gpio-matrix-keypad device exactly like a physical keypress. Both
+ *    qt_bridge_keypad_key() — not the host keyboard's qt_bridge_key()
+ *    (qt-guest-frame.cpp): the keypad events go to the machine's
+ *    device keypad (on noah-virt the unbound usb-kbd, event0, which
+ *    qte reads with the keypad's Shift symbol layer), the host keys to
+ *    its USB keyboard (no remapping), like a physical keypress versus
+ *    a plugged-in keyboard. Both
  *    handlers run inside the main-loop pump with the BQL held, like
  *    all of the guest window's input (doc/qt-display.md, "Design").
  *    A management key (host_action) is not a guest key: clicked() on
@@ -148,8 +150,8 @@ QtKeypadKey::QtKeypadKey(const QString &label, const QString &sub,
              * edge drives the pin low, so the lit state sends the
              * release edge and the unlit one the press edge.
              */
-            qt_bridge_key(this->idx, this->qcode,
-                          invert ? !on : on, false);
+            qt_bridge_keypad_key(this->idx, this->qcode,
+                                 invert ? !on : on);
         });
     } else {
         /*
@@ -160,10 +162,10 @@ QtKeypadKey::QtKeypadKey(const QString &label, const QString &sub,
          * can never get stuck in the guest's matrix.
          */
         QObject::connect(this, &QAbstractButton::pressed, this, [this]() {
-            qt_bridge_key(this->idx, this->qcode, true, false);
+            qt_bridge_keypad_key(this->idx, this->qcode, true);
         });
         QObject::connect(this, &QAbstractButton::released, this, [this]() {
-            qt_bridge_key(this->idx, this->qcode, false, false);
+            qt_bridge_keypad_key(this->idx, this->qcode, false);
         });
     }
 }
@@ -314,7 +316,7 @@ void QtDpad::press_dir(int qcode)
     if (qcode < 0 || pressed >= 0) {
         return;
     }
-    qt_bridge_key(idx, qcode, true, false);
+    qt_bridge_keypad_key(idx, qcode, true);
     pressed = qcode;
     /*
      * No mouse grab: the Wayland platform plugin grabs only popup
@@ -347,7 +349,7 @@ void QtDpad::release_dir()
     if (pressed < 0) {
         return;
     }
-    qt_bridge_key(idx, pressed, false, false);
+    qt_bridge_keypad_key(idx, pressed, false);
     pressed = -1;
     app->removeEventFilter(this);
     /*
@@ -524,7 +526,7 @@ QtKeypad::QtKeypad(int idx, QWidget *parent)
     add(2, 0, "返回", "", Q_KEY_CODE_ESC, /* row span */ 2);
     add(2, 1, "Z", "<", Q_KEY_CODE_Z);
     add(2, 2, "X", ">", Q_KEY_CODE_X);
-    add(2, 3, "C", "*", Q_KEY_CODE_C);
+    add(2, 3, "C", "/", Q_KEY_CODE_C);
     add(2, 4, "V", "?", Q_KEY_CODE_V);
     add(2, 5, "B", ":", Q_KEY_CODE_B);
     add(2, 6, "N", ";", Q_KEY_CODE_N);

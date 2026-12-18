@@ -20,9 +20,10 @@
  *
  * The key prints/QKeyCodes come from the device and np1501/keymap.yaml
  * (the gpio-matrix-keypad map). Every keycap press/release is
- * delivered to the console through the same qt_bridge_key() path as
- * the guest window's host keyboard, so the keys land on the guest's
- * gpio-matrix-keypad device exactly like physical keypresses. The
+ * delivered through qt_bridge_keypad_key() to the machine's device
+ * keypad (on noah-virt the unbound usb-kbd, event0), separate from
+ * the host keyboard's qt_bridge_key() path (the USB keyboard), so the
+ * keys get the keypad's handling exactly like physical keypresses. The
  * printed symbol layer is armed with the SHIFT keycap, a toggle:
  * while armed the guest's matrix keeps Shift down (one edge per
  * click) and the keycaps' prints switch to the symbol layer, so the

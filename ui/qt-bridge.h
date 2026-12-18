@@ -129,8 +129,17 @@ void qt_bridge_fb_unlock(int idx);
  * lock, so they queue events and flush them directly.
  */
 
-/* Keyboard. @qcode is a QKeyCode value (qapi/ui.json) or -1. */
+/*
+ * Keyboard. @qcode is a QKeyCode value (qapi/ui.json) or -1.
+ * qt_bridge_key() is the host keyboard: it is sent with the console,
+ * so it reaches the keyboard bound to it (the Noah machines' USB
+ * keyboard). qt_bridge_keypad_key() is the window's virtual keypad: it
+ * is sent with no console and reaches an unbound keyboard (the Noah
+ * machines' device keypad, event0, which qte gives the keypad's
+ * Shift symbol layer).
+ */
 void qt_bridge_key(int idx, int qcode, bool down, bool ctrl);
+void qt_bridge_keypad_key(int idx, int qcode, bool down);
 
 /*
  * Pointer press/release. @button is an InputButton value
