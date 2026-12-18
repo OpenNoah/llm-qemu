@@ -6,21 +6,21 @@
  *    pumped from the main loop (doc/qt-display.md, "Design"), so the
  *    window and its input run alongside the guest;
  *  - one window per guest display head (QtDisplayWindow): window
- *    lifecycle, exit key and event routing. The NP1500/NP1501
- *    virtual keypad (qt-keypad.{h,cpp}) is merged into the window:
- *    a VBox of a QEMU-management row (1x/2x/3x/4x guest screen
- *    size, Key Map, Exit QEMU), an HBox with the guest image
- *    flanked by the top-shell pin keys / D-pad (left) and the
- *    C/A/B/G keys (right), and the bottom-shell QWERTY block
- *    below. The (lock-protected) guest framebuffer is drawn by a
- *    dedicated child widget, QtGuestFrame (qt-guest-frame.{h,cpp}),
- *    letterboxed and sized by the scale factor (the screen's HiDPI
- *    ratio at startup, the 1x..4x buttons change it): the guest
- *    frame is a nominal 320x240 guest area (hardcoded for now)
- *    occupying N times that in *physical* monitor pixels (the Qt
- *    logical size divides by the screen's device pixel ratio),
- *    capped to the screen height on first show; the real guest
- *    framebuffer is letterboxed into the area and mouse
+ *    lifecycle, exit key and event routing. The window is a VBox of
+ *    a QEMU-management row (1x/2x/3x/4x guest screen size, Key Map,
+ *    Exit QEMU) and the device around the guest screen, built from
+ *    the device layout description (-display qt,layout=FILE;
+ *    qt-layout.{h,cpp}, ui/qt-layouts/README.md) out of the key
+ *    widgets in qt-keypad.{h,cpp}. The (lock-protected) guest
+ *    framebuffer is drawn by a dedicated child widget, QtGuestFrame
+ *    (qt-guest-frame.{h,cpp}), letterboxed and sized by the scale
+ *    factor (the screen's HiDPI ratio at startup, the 1x..4x buttons
+ *    change it): the guest frame is the nominal screen size (the
+ *    layout's "screen", else the guest framebuffer size when the
+ *    window is created) occupying N times that in *physical* monitor
+ *    pixels (the Qt logical size divides by the screen's device
+ *    pixel ratio), capped to the screen height on first show; the
+ *    real guest framebuffer is letterboxed into the area and mouse
  *    coordinates are mapped through the letterbox.
  *    QtGuestFrame also owns all guest input: keyboard via the QKeyCode
  *    bridge (like the SDL2 driver), pointer input as absolute guest
@@ -60,6 +60,7 @@
 
 #include "qt-guest-frame.h"
 #include "qt-keypad.h"
+#include "qt-layout.h"
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -119,16 +120,17 @@ void *qt_bridge_event_new(int type, int idx, int w, int h, int x, int y,
 /* GUI thread objects                                                  */
 
 /*
- * The nominal guest framebuffer size for window sizing (hardcoded
- * for now): the guest frame of a window at scale factor N occupies
- * (kGuestW, kGuestH) x N in *physical* monitor pixels (the Qt
- * logical size divides by the screen's device pixel ratio). The real
- * guest framebuffer is letterboxed into that area by QtGuestFrame,
- * so the window size is independent of the guest's actual
- * resolution.
+ * The device layout description (qt_bridge_gui_start(): the
+ * -display qt,layout= file, or the screen-only default). Its "screen"
+ * is the nominal guest framebuffer size for window sizing: the guest
+ * frame of a window at scale factor N occupies screen x N in
+ * *physical* monitor pixels (the Qt logical size divides by the
+ * screen's device pixel ratio). Without one, the guest framebuffer's
+ * size when the window is created is used. The real guest framebuffer
+ * is letterboxed into that area by QtGuestFrame, so later guest mode
+ * changes do not resize the window.
  */
-static const int kGuestW = 320;
-static const int kGuestH = 240;
+static QtLayoutDesc qt_layout;
 
 class QtDisplayWindow;
 
@@ -192,7 +194,8 @@ static void qt_flush_wayland_commit()
 class QtDisplayWindow : public QWidget
 {
 public:
-    QtDisplayWindow(int idx, int scale);
+    /* @guest_size: the nominal guest screen size (see qt_layout) */
+    QtDisplayWindow(int idx, int scale, QSize guest_size);
 
     /*
      * Guest framebuffer region changed (guest coordinates). Schedules
@@ -219,12 +222,17 @@ public:
     /*
      * The guest screen size factor (the management row's 1x..4x
      * buttons): the guest frame then occupies N times the nominal
-     * 320x240 guest area in *physical* monitor pixels (HiDPI: the
-     * Qt logical size divides by the device pixel ratio); with the
-     * merged keypad the frame around the image (D-pad, C/A/B/G
-     * column, key block, management row) is kept.
+     * guest area in *physical* monitor pixels (HiDPI: the Qt logical
+     * size divides by the device pixel ratio); the device around the
+     * image (the layout's keys) and the management row are kept.
      */
     void set_scale(int s);
+
+    /*
+     * Lower the scale factor (via its button) until the window's
+     * minimum height fits @avail, or 1x is reached.
+     */
+    void fit_height(int avail);
 
 protected:
     void paintEvent(QPaintEvent *ev) override;
@@ -237,22 +245,21 @@ private:
     /* Apply the scale factor: pin the frame at the nominal area. */
     void apply_scale();
 
+    /* flip every keycap's printed layer (a layer toggle, Shift) */
+    void set_symbol_layer(bool s);
+
     int idx;
     int scale;  /* guest screen size factor (N x the nominal guest area) */
+    QSize guest_size;  /* the nominal guest area at 1x (guest pixels) */
     QtGuestFrame *guest;
 
     /*
-     * The merged NP1500 virtual keypad: all children of this
-     * window, kept in the constructor's box layout (management
-     * row | D-pad + pin keys / guest / C/A/B/G | the QWERTY
-     * block).
+     * The device around the guest screen: children of this window
+     * built from the layout description (qt_layout_build()).
      */
-    QtKeypad *keypad;    /* the bottom-shell QWERTY block */
+    QtLayoutWidgets device;
     QWidget *mgmt;       /* the QEMU-management row */
-    QtDpad *dpad;        /* the top-shell 4-directional key */
-    QWidget *top_keys;   /* the top-shell C/A/B/G column */
     QtKeypadKey *exit_key;  /* the Exit QEMU management key */
-    QWidget *pin_keys;  /* the dedicated pin key column (Power) */
     QPushButton *keymap_btn;  /* the Key Map toggle button */
     bool keymap_view;  /* the Key Map toggle state (keycaps show qcodes) */
     QButtonGroup *scale_group;  /* the 1x..4x guest size buttons */
@@ -261,17 +268,13 @@ private:
 /* ------------------------------------------------------------------ */
 /* Window implementation                                               */
 
-QtDisplayWindow::QtDisplayWindow(int idx, int scale)
+QtDisplayWindow::QtDisplayWindow(int idx, int scale, QSize guest_size)
     : idx(idx)
     , scale(scale < 1 ? 1 : scale)
-
+    , guest_size(guest_size)
     , guest(nullptr)
-    , keypad(nullptr)
     , mgmt(nullptr)
-    , dpad(nullptr)
-    , top_keys(nullptr)
     , exit_key(nullptr)
-    , pin_keys(nullptr)
     , keymap_btn(nullptr)
     , keymap_view(false)
     , scale_group(nullptr)
@@ -294,46 +297,6 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
      * input (see qt-guest-frame.h).
      */
     guest = new QtGuestFrame(idx, this);
-
-    /*
-      * The NP1500/NP1501 virtual keypad merged into this window
-      * (doc/qt-display.md): the physical clamshell layout as a
-      * VBox of HBoxes/VBoxes —
-      *
-      *   top: the QEMU-management row (host controls: Key Map,
-      *         Exit QEMU — the window's former exit button, moved
-      *         here);
-      *   middle (an HBox): the dedicated pin key at the top of
-      *         the left column (qt_keypad_pin_keys(): Power —
-      *         the device's physical power button, pin 0/f12;
-      *         the USB/charging/SD pins are status inputs on the
-      *         hardware, not keys) with the top-shell D-pad
-      *         centered below it by stretches |
-      *         the guest image (all of the middle row's surplus
-      *         space goes to it) | the 4 keys right of the screen
-      *         (the device's C/A/B/G, printed
-      *         Back/PgUp/PgDown/Enter; C/G duplicate 返回/输入 and
-      *         send the same Esc/Return; the round
-      *         element among them is decoration), centered
-      *         vertically by stretches;
-      *   bottom (an HBox): the bottom-shell QWERTY block
-      *         (QtKeypad), centered by stretches.
-      *
-      * Every device key drives console 0's device keypad through
-      * qt_bridge_keypad_key(), apart from the host keyboard's
-      * qt_bridge_key() path (the USB keyboard); the keycaps are
-      * NoFocus children, so the guest frame keeps keyboard focus.
-      */
-    keypad = new QtKeypad(idx, this);
-    dpad = new QtDpad(idx, qt_app, this);
-    top_keys = qt_keypad_top_keys(idx, this);
-
-    /*
-     * The device's dedicated-pin key (np1501/keymap.yaml pin-0):
-     * Power (press/release) — see qt_keypad_pin_keys() in
-     * qt-keypad.cpp; the status pins get no keycaps.
-     */
-    pin_keys = qt_keypad_pin_keys(idx, this);
 
     /* the QEMU-management row: host controls, not guest keys */
     mgmt = new QWidget(this);
@@ -378,7 +341,7 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
 
     /*
      * Guest screen size (1x..4x): the guest frame occupies N
-     * times the nominal 320x240 guest area in *physical*
+     * times the nominal guest area in *physical*
      * monitor pixels (HiDPI: the Qt logical size divides by the
      * screen's device pixel ratio). One lit at a time; the
      * window's current factor starts lit.
@@ -466,79 +429,40 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
     mh->addWidget(exit_key);
 
     /*
-     * The window layout — a VBox of the management row, the
-     * middle row (an HBox), and the keypad row (an HBox):
+     * The window layout — a VBox of the management row and the
+     * device: the layout description's tree (qt_layout_build()),
+     * with the guest frame at its "screen" node. The guest carries
+     * the device's only automatic stretch factor: first claim on
+     * any surplus, capped by its size policy — pinned to the lit
+     * factor it is Fixed at the factor's nominal size; with all
+     * factors deactivated it drops its hint to the nominal 1x size
+     * and gains the MinimumExpanding size policy (set_free_size()),
+     * so it fills all the space available, never below the 1x size.
+     * A factor click re-pins it (apply_scale()). Stretches in the
+     * description center the keys around it.
      *
-     *   mgmt (full width)
-     *   [pin_keys, stretch,        [stretch]  [guest
-     *    dpad, stretch]  [stretch] (stretch  [stretch,
-     *   (left VBox)               1)]        top_keys,
-     *                                                  stretch]
-     *                                                 (right VBox)
-     *   [stretch, keypad, stretch] (bottom HBox)
-     *
-     * The only stretch factor goes to the guest; the stretches
-     * on either side of it take whatever surplus its size
-     * policy doesn't, centering it between the left and right
-     * columns. The D-pad, the top-shell buttons, and the keypad
-     * are centered by the stretches around them.
+     * Every device key drives console idx's device keypad through
+     * qt_bridge_keypad_key(), apart from the host keyboard's
+     * qt_bridge_key() path (the USB keyboard); the keycaps are
+     * NoFocus children, so the guest frame keeps keyboard focus.
      */
     QVBoxLayout *outer = new QVBoxLayout(this);
     outer->setContentsMargins(8, 8, 8, 8);
     outer->setSpacing(8);
     outer->addWidget(mgmt);
+    outer->addLayout(qt_layout_build(qt_layout, this, idx, qt_app, guest,
+                                     &device), 1);
 
-    QHBoxLayout *mid = new QHBoxLayout();
-    mid->setSpacing(8);
-    QVBoxLayout *left = new QVBoxLayout();
-    left->setSpacing(8);
-    left->addWidget(pin_keys);
     /*
-     * Stretches on either side of the D-pad absorb any vertical
-     * surplus in the middle row, centering it.
+     * A layer toggle (Shift) switches every keycap's print to the
+     * printed symbol layer while armed, so the user sees the key
+     * they are getting.
      */
-    left->addStretch();
-    left->addWidget(dpad);
-    left->addStretch();
-    QVBoxLayout *right = new QVBoxLayout();
-    right->setSpacing(8);
-    /*
-     * Stretches on top and bottom of the top-shell buttons
-     * right of the screen (C/A/B/G) keep them at their natural
-     * size.
-     */
-    right->addStretch();
-    right->addWidget(top_keys);
-    right->addStretch();
-    mid->addLayout(left);
-    /*
-     * The guest carries the only stretch factor: first claim on
-     * any horizontal surplus, capped by its size policy —
-     * pinned to the lit factor it is Fixed at the factor's
-     * nominal size; with all factors deactivated it drops its
-     * hint to the nominal 1x size and gains the MinimumExpanding
-     * size policy (set_free_size()), so it fills all the space
-     * available, never below the 1x size. A factor click
-     * re-pins it (apply_scale()). The stretches on either side
-     * take whatever surplus the guest's policy doesn't,
-     * centering it between the left and right columns.
-     */
-    mid->addStretch();
-    mid->addWidget(guest, 1);
-    mid->addStretch();
-    mid->addLayout(right);
-    outer->addLayout(mid);
-
-    QHBoxLayout *bottom = new QHBoxLayout();
-    bottom->setSpacing(8);
-    /*
-     * Stretches on either side of the keypad absorb any
-     * horizontal surplus, keeping the keypad centered.
-     */
-    bottom->addStretch();
-    bottom->addWidget(keypad);
-    bottom->addStretch();
-    outer->addLayout(bottom);
+    for (QtKeypadKey *k : device.layer_keys) {
+        QObject::connect(k, &QAbstractButton::pressed, this, [this, k]() {
+            set_symbol_layer(k->is_on());
+        });
+    }
 
     /*
      * Click the button for the initial scale factor: the click
@@ -557,34 +481,54 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
 void QtDisplayWindow::show_keymap()
 {
     /*
-     * Flip every keycap (the QWERTY block, the top-shell column, the
-     * D-pad) into — or back out of — the key-map view, where each
-     * prints the QKeyCode it drives in the guest's matrix. The top
-     * column's keys live outside the QtKeypad block, hence the
-     * separate helper (qt-keypad.h).
+     * Flip every keycap and D-pad into — or back out of — the
+     * key-map view, where each prints the QKeyCode it drives in the
+     * guest's matrix.
      */
     keymap_view = !keymap_view;
-    keypad->set_keymap_view(keymap_view);
-    dpad->set_keymap_view(keymap_view);
-    qt_keypad_column_set_keymap_view(top_keys, keymap_view);
-    qt_keypad_column_set_keymap_view(pin_keys, keymap_view);
+    for (QtKeypadKey *k : device.keys) {
+        k->set_keymap_view(keymap_view);
+    }
+    for (QtDpad *d : device.dpads) {
+        d->set_keymap_view(keymap_view);
+    }
     keymap_btn->setChecked(keymap_view);
+}
+
+void QtDisplayWindow::set_symbol_layer(bool s)
+{
+    /* keys without a printed layer ignore it */
+    for (QtKeypadKey *k : device.keys) {
+        k->set_symbol_layer(s);
+    }
+}
+
+void QtDisplayWindow::fit_height(int avail)
+{
+    while (scale > 1 && minimumSize().height() > avail) {
+        if (QAbstractButton *b = scale_group->button(scale - 1)) {
+            b->click();
+        } else {
+            set_scale(scale - 1);
+        }
+    }
 }
 
 QSize QtDisplayWindow::nominal_guest_area(int s) const
 {
     /*
-     * `s` times the nominal 320x240 guest area, in *physical*
-     * monitor pixels. Qt sizes are logical (physical = logical x
-     * device pixel ratio), so divide — on a 2x HiDPI monitor 2x is a
-     * 320x240 logical area, on a 1x display a 640x480 one.
+     * `s` times the nominal guest area, in *physical* monitor
+     * pixels. Qt sizes are logical (physical = logical x device
+     * pixel ratio), so divide — for a 320x240 screen, on a 2x HiDPI
+     * monitor 2x is a 320x240 logical area, on a 1x display a
+     * 640x480 one.
      */
     double dpr = devicePixelRatioF();
     if (dpr <= 0.0) {
         dpr = 1.0;
     }
-    return QSize(qMax(1, (int)qRound(kGuestW * s / dpr)),
-                 qMax(1, (int)qRound(kGuestH * s / dpr)));
+    return QSize(qMax(1, (int)qRound(guest_size.width() * s / dpr)),
+                 qMax(1, (int)qRound(guest_size.height() * s / dpr)));
 }
 
 void QtDisplayWindow::set_scale(int s)
@@ -729,9 +673,8 @@ void QtDisplayWindow::resizeEvent(QResizeEvent *e)
      * MinimumExpanding size policy, sizeHint at the nominal 1x
      * size, filling the cell; see set_free_size()), and both
      * states are set by the scale buttons, not by resize
-     * events. The box layout keeps the keypad pieces in place
-     * (stretches around the D-pad, the top-shell buttons, and
-     * the keypad absorb any surplus).
+     * events. The layout keeps the device's keys in place
+     * (the description's stretches absorb any surplus).
      */
 }
 
@@ -760,8 +703,9 @@ void QtDisplayWindow::updateRegion(int gw, int gh, int x, int y)
      * rows: a full repaint rewrites every pixel of the guest area
      * (and dark-fills the rest) on each update, so the committed
      * Wayland buffer can never mix stale states (e.g. while the
-     * window is being dragged or resized). The guest framebuffer is
-     * only 320x240, so a full repaint is cheap.
+     * window is being dragged or resized). The device framebuffers
+     * are small (a few hundred pixels a side), so a full repaint is
+     * cheap.
      */
     guest->update();
 }
@@ -814,32 +758,22 @@ bool QtGuiController::event(QEvent *e)
 QtDisplayWindow *QtGuiController::window_for(int idx, int w, int h)
 {
     QtDisplayWindow *win = windows.value(idx, nullptr);
-    int eff = scale;
-    /* do not start with a window taller than the screen */
-    if (QScreen *scr = QGuiApplication::primaryScreen()) {
-        int avail = scr->availableGeometry().height();
-        /* the merged keypad frame (management row + key block) */
-        avail -= 224;
-        /*
-         * The logical guest area at factor N is kGuestH * N / dpr
-         * (physical monitor pixels = logical x dpr), so the largest
-         * N that fits the screen height is avail * dpr / kGuestH.
-         */
-        double dpr = scr->devicePixelRatio();
-        if (dpr <= 0.0) {
-            dpr = 1.0;
-        }
-        int fit = (int)(avail * dpr / kGuestH);
-        if (fit > 0 && fit < eff) {
-            eff = fit;
-        }
-    }
     if (!win) {
         /*
-         * The window creates its own merged virtual keypad as
-         * child widgets (doc/qt-display.md).
+         * The nominal guest area: the layout's screen size, else the
+         * guest framebuffer's size now.
          */
-        win = new QtDisplayWindow(idx, eff);
+        QSize gs = qt_layout.screen.isValid() ? qt_layout.screen
+                                              : QSize(qMax(1, w), qMax(1, h));
+        /*
+         * The window builds the device around the guest screen as
+         * its child widgets (qt-layout.h).
+         */
+        win = new QtDisplayWindow(idx, scale, gs);
+        /* do not start with a window taller than the screen */
+        if (QScreen *scr = QGuiApplication::primaryScreen()) {
+            win->fit_height(scr->availableGeometry().height());
+        }
         windows.insert(idx, win);
         win->show();
     }
@@ -868,8 +802,19 @@ QtDisplayWindow *QtGuiController::window_for(int idx, int w, int h)
  * list. Keeping Qt on the main thread makes all GLib access single-threaded
  * (the same arrangement as QEMU's GTK backend).
  */
-void qt_bridge_gui_start(void)
+bool qt_bridge_gui_start(const char *layout, char **err)
 {
+    /* the device layout description: validated before any window */
+    if (layout && *layout) {
+        QString e;
+        if (!qt_layout_load(layout, &qt_layout, &e)) {
+            *err = g_strdup(e.toUtf8().constData());
+            return false;
+        }
+    } else {
+        qt_layout_default(&qt_layout);
+    }
+
     /*
      * Request an opaque (no-alpha) surface: on X11 the window is
      * XRGB8888. On Wayland the shm backing store takes the *screen's*
@@ -899,7 +844,7 @@ void qt_bridge_gui_start(void)
 
     /*
      * The initial scale factor follows the screen's HiDPI ratio:
-     * the guest frame then occupies the nominal 320x240 area in
+     * the guest frame then occupies the nominal guest area in
      * *logical* pixels (physical = dpr x nominal — one guest pixel
      * per dpr x dpr monitor pixels), rounded to the nearest button
      * factor and clamped to 1x..4x. Fall back to 2x when there is
@@ -914,6 +859,7 @@ void qt_bridge_gui_start(void)
         }
     }
     qt_controller = new QtGuiController(scale);
+    return true;
 }
 
 /*

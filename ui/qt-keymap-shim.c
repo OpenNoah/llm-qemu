@@ -34,9 +34,15 @@
 
 #include "qemu/osdep.h"
 #include "qapi/qapi-types-ui.h"  /* QKeyCode, QKeyCode_str */
+#include "qapi/util.h"
 #include "qt-keymap-shim.h"
 
 const char *qt_keypad_qcode_name(int qcode)
 {
     return QKeyCode_str(qcode);
+}
+
+int qt_keypad_qcode_from_name(const char *name)
+{
+    return qapi_enum_parse(&QKeyCode_lookup, name, -1, NULL);
 }

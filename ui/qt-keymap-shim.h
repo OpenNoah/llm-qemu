@@ -38,6 +38,8 @@ extern "C" {
  * QKeyCode instead of its key print.
  */
 const char *qt_keypad_qcode_name(int qcode);
+/* QKeyCode for a qapi name ("q", "ret", "f12"), or -1 if unknown */
+int qt_keypad_qcode_from_name(const char *name);
 
 #ifdef __cplusplus
 }

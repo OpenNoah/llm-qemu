@@ -639,7 +639,16 @@ static void qt_display_init(DisplayState *ds, DisplayOptions *o)
      * before the listeners are registered, because registration posts
      * events to it.
      */
-    qt_bridge_gui_start();
+    {
+        char *err = NULL;
+        const char *layout = o->u.qt.layout;
+
+        if (!qt_bridge_gui_start(layout, &err)) {
+            error_report("qt: layout %s: %s", layout, err ? err : "invalid");
+            g_free(err);
+            exit(1);
+        }
+    }
 
     qt_consoles = g_new0(struct qt_console, qt_num_outputs);
     for (i = 0; i < qt_num_outputs; i++) {

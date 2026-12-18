@@ -1,9 +1,8 @@
 /*
- * QEMU Qt display driver: virtual keypad (NP1500/NP1501) implementation
+ * QEMU Qt display driver: device key widgets (implementation)
  *
- * See qt-keypad.h for the split. The widgets render the device's
- * physical keys as children of the display window (QtDisplayWindow
- * keeps them in a QGridLayout around the guest image):
+ * See qt-keypad.h. The keycaps and D-pads are created by the layout
+ * builder (qt-layout.cpp) from the device's layout description:
  *
  *  - QtKeypadKey: one keycap. A QAbstractButton (NoFocus, no
  *    auto-repeat) whose pressed()/released() are wired to
@@ -12,33 +11,22 @@
  *    device keypad (on noah-virt the unbound usb-kbd, event0, which
  *    qte reads with the keypad's Shift symbol layer), the host keys to
  *    its USB keyboard (no remapping), like a physical keypress versus
- *    a plugged-in keyboard. Both
- *    handlers run inside the main-loop pump with the BQL held, like
- *    all of the guest window's input (doc/qt-display.md, "Design").
+ *    a plugged-in keyboard. Both handlers run inside the main-loop
+ *    pump with the BQL held, like all of the guest window's input.
  *    A management key (host_action) is not a guest key: clicked() on
  *    a full press+release requests a guest poweroff
- *    (qt_bridge_shutdown) — the window's former Exit QEMU button.
+ *    (qt_bridge_shutdown) — the window's Exit QEMU button.
  *
- *  - QtDpad: the round 4-directional key of the top shell — one
- *    physical button whose four edges are the keymap's
- *    Right/Down/Left/Up "(Top)" keys.
+ *  - QtDpad: a round 4-directional key — one physical button whose
+ *    four edges are separate keys.
  *
- *  - QtKeypad: the bottom-shell QWERTY block with its printed symbol
- *    layer and the tall 返回/输入 side keys.
- *
- *  - qt_keypad_top_keys(): the 4 keys right of the screen on the top
- *    shell, printed Back/PgUp/PgDown/Enter like the device's C/A/B/G;
- *    C and G duplicate the bottom shell's 返回/输入 and send the
- *    same Esc/Return — the round element among them on
- *    the device is decoration, not a key.
- *
- * The symbol layer works like on the device: the SHIFT keycap is a
- * toggle — clicking it arms the symbol layer (the guest's matrix then
- * keeps Shift down, one edge per click, like a finger resting on the
- * physical key, and every keycap's print switches to the symbol
- * layer); the next keycap press is a Shift+key chord (Q = 1), and a
- * second click on SHIFT disarms it. A tap on any other key alone
- * sends just that key.
+ * A toggle key with "layer" set (Shift) works like on the device:
+ * clicking it arms the symbol layer (the guest's matrix then keeps
+ * Shift down, one edge per click, like a finger resting on the
+ * physical key, and the window switches every keycap's print to the
+ * symbol layer); the next keycap press is a Shift+key chord, and a
+ * second click disarms it. A tap on any other key alone sends just
+ * that key.
  *
  * Copyright (c) 2026 OpenNoah
  *
@@ -91,7 +79,6 @@ typedef struct QNull QNull;
 #include <QPainter>
 #include <QPaintEvent>
 #include <QPolygon>
-#include <QVBoxLayout>
 
 /* ------------------------------------------------------------------ */
 /* One keycap                                                          */
@@ -283,16 +270,20 @@ void QtKeypadKey::paintEvent(QPaintEvent *ev)
 }
 
 /* ------------------------------------------------------------------ */
-/* The top-shell D-pad                                                 */
+/* The D-pad                                                           */
 
-QtDpad::QtDpad(int idx, QApplication *app, QWidget *parent)
+QtDpad::QtDpad(int idx, QApplication *app, QWidget *parent,
+               const int qcodes[4], int size)
     : QWidget(parent)
     , app(app)
     , idx(idx)
     , pressed(-1)
     , keymap_view(false)
 {
-    setFixedSize(kSize, kSize);
+    for (int i = 0; i < 4; i++) {
+        this->qcodes[i] = qcodes[i];
+    }
+    setFixedSize(size, size);
     setFocusPolicy(Qt::NoFocus);
     setAttribute(Qt::WA_OpaquePaintEvent);
 }
@@ -301,14 +292,15 @@ int QtDpad::dir_at(const QPoint &p) const
 {
     int dx = p.x() - width() / 2;
     int dy = p.y() - height() / 2;
+    int r = width() / 4;
     /* the small center dead zone presses nothing */
-    if (dx * dx + dy * dy < (kSize / 4) * (kSize / 4)) {
+    if (dx * dx + dy * dy < r * r) {
         return -1;
     }
     if (abs(dx) > abs(dy)) {
-        return dx > 0 ? Q_KEY_CODE_RIGHT : Q_KEY_CODE_LEFT;
+        return dx > 0 ? qcodes[1] : qcodes[3];
     }
-    return dy > 0 ? Q_KEY_CODE_DOWN : Q_KEY_CODE_UP;
+    return dy > 0 ? qcodes[2] : qcodes[0];
 }
 
 void QtDpad::press_dir(int qcode)
@@ -407,14 +399,16 @@ void QtDpad::paintEvent(QPaintEvent *ev)
 
     /* the four directions: arrow triangles (the pressed one lit) */
     struct Arrow { int qcode; int vx, vy; };
-    static const Arrow arrows[] = {
-        { Q_KEY_CODE_UP, 0, -1 },
-        { Q_KEY_CODE_RIGHT, 1, 0 },
-        { Q_KEY_CODE_DOWN, 0, 1 },
-        { Q_KEY_CODE_LEFT, -1, 0 },
+    const Arrow arrows[] = {
+        { qcodes[0], 0, -1 },
+        { qcodes[1], 1, 0 },
+        { qcodes[2], 0, 1 },
+        { qcodes[3], -1, 0 },
     };
     int cx = width() / 2, cy = height() / 2;
-    const int r0 = 18, ah = 8, aw = 4;
+    /* arrow geometry, scaled from the 60 px default */
+    const int r0 = width() * 18 / 60, ah = width() * 8 / 60,
+              aw = qMax(2, width() * 4 / 60);
 
     if (keymap_view) {
         /*
@@ -458,232 +452,5 @@ void QtDpad::paintEvent(QPaintEvent *ev)
             << QPoint(bx + px * aw, by + py * aw)
             << QPoint(bx - px * aw, by - py * aw);
         p.drawPolygon(tri);
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* The bottom-shell QWERTY block                                       */
-
-QtKeypad::QtKeypad(int idx, QWidget *parent)
-    : QWidget(parent)
-    , idx(idx)
-{
-    /*
-     * The QWERTY block as on the device: 10 columns x 4 rows, the
-     * tall 返回/输入 side keys spanning the last two rows. @label is
-     * the keycap print, @sub the printed symbol layer. QKeyCodes from
-     * np1501/keymap.yaml.
-     */
-    setAttribute(Qt::WA_OpaquePaintEvent);
-
-    QVBoxLayout *box = new QVBoxLayout(this);
-    box->setContentsMargins(kMargin, kMargin, kMargin, kMargin);
-    box->setSpacing(kGap);
-
-    QGridLayout *grid = new QGridLayout;
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setSpacing(kGap);
-
-    auto add = [&](int r, int c, const char *label, const char *sub,
-                   int qcode, int row_span = 1, int col_span = 1,
-                   bool toggle_key = false) -> QtKeypadKey * {
-        QtKeypadKey *b = new QtKeypadKey(QString::fromUtf8(label),
-                                         QString::fromUtf8(sub), qcode,
-                                         idx, this, false, toggle_key);
-        b->setFixedSize(col_span > 1
-                            ? kKeyW * col_span + kGap * (col_span - 1) : kKeyW,
-                        row_span > 1
-                            ? kKeyH * row_span + kGap * (row_span - 1) : kKeyH);
-        grid->addWidget(b, r, c, row_span, col_span);
-        keys.append(b);
-        return b;
-    };
-
-    /* number row */
-    add(0, 0, "Q", "1", Q_KEY_CODE_Q);
-    add(0, 1, "W", "2", Q_KEY_CODE_W);
-    add(0, 2, "E", "3", Q_KEY_CODE_E);
-    add(0, 3, "R", "4", Q_KEY_CODE_R);
-    add(0, 4, "T", "5", Q_KEY_CODE_T);
-    add(0, 5, "Y", "6", Q_KEY_CODE_Y);
-    add(0, 6, "U", "7", Q_KEY_CODE_U);
-    add(0, 7, "I", "8", Q_KEY_CODE_I);
-    add(0, 8, "O", "9", Q_KEY_CODE_O);
-    add(0, 9, "P", "0", Q_KEY_CODE_P);
-
-    /* home row */
-    add(1, 0, "A", "!", Q_KEY_CODE_A);
-    add(1, 1, "S", "@", Q_KEY_CODE_S);
-    add(1, 2, "D", "#", Q_KEY_CODE_D);
-    add(1, 3, "F", "%", Q_KEY_CODE_F);
-    add(1, 4, "G", ",", Q_KEY_CODE_G);
-    add(1, 5, "H", ".", Q_KEY_CODE_H);
-    add(1, 6, "J", "*", Q_KEY_CODE_J);
-    add(1, 7, "K", "(", Q_KEY_CODE_K);
-    add(1, 8, "L", ")", Q_KEY_CODE_L);
-
-    /* bottom letter row, with the tall 返回/输入 side keys */
-    add(2, 0, "返回", "", Q_KEY_CODE_ESC, /* row span */ 2);
-    add(2, 1, "Z", "<", Q_KEY_CODE_Z);
-    add(2, 2, "X", ">", Q_KEY_CODE_X);
-    add(2, 3, "C", "/", Q_KEY_CODE_C);
-    add(2, 4, "V", "?", Q_KEY_CODE_V);
-    add(2, 5, "B", ":", Q_KEY_CODE_B);
-    add(2, 6, "N", ";", Q_KEY_CODE_N);
-    add(2, 7, "M", "\\", Q_KEY_CODE_M);
-    add(2, 8, "'", "\"", Q_KEY_CODE_APOSTROPHE);
-    add(2, 9, "输入", "", Q_KEY_CODE_RET, /* row span */ 2);
-
-    /* function row (the wide 空格 key spans two columns) */
-    shift_key = add(3, 1, "SHIFT", "", Q_KEY_CODE_SHIFT, 1, 1,
-                    /* toggle_key */ true);
-    add(3, 2, "目录", "", Q_KEY_CODE_MENU);
-    add(3, 3, "输入法", "", Q_KEY_CODE_F3);
-    add(3, 4, "空格", "", Q_KEY_CODE_SPC, 1, /* col span */ 2);
-    add(3, 6, "Caps", "", Q_KEY_CODE_CAPS_LOCK);
-    add(3, 7, "删除", "", Q_KEY_CODE_BACKSPACE);
-    add(3, 8, "发音", "", Q_KEY_CODE_F2);
-
-    /*
-     * SHIFT is a toggle: while armed, the guest's matrix keeps Shift
-     * down (one edge per click), so the next keycap press is a
-     * Shift+key chord — the printed symbol layer, like holding the
-     * physical key. Armed, every keycap switches its print to the
-     * symbol layer so the user sees the key they are getting.
-     */
-    QObject::connect(shift_key, &QAbstractButton::pressed, this, [this]() {
-        set_symbol_layer(shift_key->is_on());
-    });
-
-    /* center the fixed-size key block when the panel is wider */
-    QHBoxLayout *center = new QHBoxLayout;
-    center->setContentsMargins(0, 0, 0, 0);
-    center->addStretch();
-    center->addLayout(grid);
-    center->addStretch();
-    box->addLayout(center);
-}
-
-void QtKeypad::set_symbol_layer(bool s)
-{
-    /* the shift key has no sublayer: the swap is a no-op for it */
-    for (QtKeypadKey *k : keys) {
-        k->set_symbol_layer(s);
-    }
-}
-
-void QtKeypad::set_keymap_view(bool on)
-{
-    for (QtKeypadKey *k : keys) {
-        k->set_keymap_view(on);
-    }
-}
-
-void QtKeypad::paintEvent(QPaintEvent *ev)
-{
-    /*
-     * Dark fill like the guest window's letterbox margins: the keycaps
-     * paint themselves on top (no theme background can show through,
-     * whatever the palette is).
-     */
-    QPainter p(this);
-    QRegion dirty = ev->region();
-    for (int i = 0; i < dirty.rectCount(); i++) {
-        p.fillRect(dirty.rects()[i], QColor(0x10, 0x10, 0x10));
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* The top-shell C/A/B/G column                                        */
-
-/*
- * The 4 keys right of the screen on the top shell, printed
- * Back/PgUp/PgDown/Enter like the device's C/A/B/G (the round element
- * among them is decoration, not a key, so it is not rendered). Back
- * and Enter duplicate the bottom shell's 返回/输入 and send the same
- * Esc/Return. (The full-sim tree sends them as F5/F4 so its matrix
- * keypad, whose qcode lookup takes the first match, can address the
- * duplicate positions; noah-virt's guest keyboard is usb-kbd, which
- * hands F5/F4 to the guest verbatim and qpe ignores them, so the keys
- * did nothing here.) PgUp/PgDown are what they print. Unlike the QWERTY
- * block, these keys have no symbol layer — the Shift toggle does not
- * touch them (they are created outside the QtKeypad block, whose
- * set_symbol_layer only reaches its own keycaps). The display
- * window's Key Map toggle reaches them through
- * qt_keypad_column_set_keymap_view().
- */
-struct TopKey { const char *label; int qcode; };
-static const TopKey top_keys[] = {
-    { "Back",   Q_KEY_CODE_ESC },  /* device C: same key as 返回 */
-    { "PgUp",   Q_KEY_CODE_PGUP },
-    { "PgDown", Q_KEY_CODE_PGDN },
-    { "Enter",  Q_KEY_CODE_RET },  /* device G: same key as 输入 */
-};
-
-QWidget *qt_keypad_top_keys(int idx, QWidget *parent)
-{
-    QWidget *col = new QWidget(parent);
-    QVBoxLayout *box = new QVBoxLayout(col);
-    box->setContentsMargins(0, 0, 0, 0);
-    box->setSpacing(QtKeypad::kGap);
-    for (const TopKey &k : top_keys) {
-        QtKeypadKey *b = new QtKeypadKey(QString::fromUtf8(k.label),
-                                         QString(), k.qcode, idx, col);
-        b->setFixedSize(64, QtKeypad::kKeyH);
-        box->addWidget(b);
-    }
-    return col;
-}
-
-/*
- * The device's dedicated-pin key (np1501/keymap.yaml pin-0): the
- * power button (f12 — a press/release like the physical button).
- * The other dedicated pins (pin-1..3: charging done, USB connected,
- * SD inserted) are status inputs on the hardware, not keys, so they
- * get no keycaps here; a column widget for the display window's grid
- * (top of the D-pad column, below the management row).
- */
-QWidget *qt_keypad_pin_keys(int idx, QWidget *parent)
-{
-    struct PinKey { const char *label; int qcode; bool toggle, invert,
-                        armed; };
-    /*
-     * Only the Power button is a real key on the device (pin 0, f12).
-     * The USB-port/charging/SD-card pins (f10/f9/f11) are status
-     * inputs on the hardware, not keys — no keycaps for them here;
-     * the full-sim matrix keeps their map entries for host injection.
-     */
-    static const PinKey pin_keys[] = {
-        { "Power", Q_KEY_CODE_F12, false, false, false },
-    };
-    QWidget *col = new QWidget(parent);
-    QVBoxLayout *box = new QVBoxLayout(col);
-    box->setContentsMargins(0, 0, 0, 0);
-    box->setSpacing(QtKeypad::kGap);
-    for (const PinKey &k : pin_keys) {
-        QtKeypadKey *b = new QtKeypadKey(QString::fromUtf8(k.label),
-                                         QString(), k.qcode, idx, col,
-                                         /* host_action */ false,
-                                         k.toggle, k.invert, k.armed);
-        b->setFixedSize(QtDpad::kSize, QtKeypad::kKeyH);
-        box->addWidget(b);
-    }
-    return col;
-}
-
-/* ------------------------------------------------------------------ */
-/* The "Key Map" toggle                                                */
-
-void qt_keypad_column_set_keymap_view(QWidget *col, bool on)
-{
-    /*
-     * The column's children are the keycaps (and its layout).
-     * dynamic_cast, not findChildren<QtKeypadKey*>: the moc-free
-     * build has no Q_OBJECT, so Qt's meta-object cast is out.
-     */
-    for (QObject *c : col->children()) {
-        if (QtKeypadKey *k = dynamic_cast<QtKeypadKey *>(c)) {
-            k->set_keymap_view(on);
-        }
     }
 }

@@ -181,6 +181,7 @@ if qt.found()
     'qt-guest-frame.cpp',
     'qt-keymap-shim.c',
     'qt-keypad.cpp',
+    'qt-layout.cpp',
   ))
   ui_modules += {'qt' : qt_ss}
 endif

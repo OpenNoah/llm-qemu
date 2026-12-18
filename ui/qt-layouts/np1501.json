@@ -1,0 +1,79 @@
+{
+  "comment": "NP1500/NP1501: top shell (Power pin key, round D-pad, Back/PgUp/PgDown/Enter) around the 320x240 screen, bottom-shell QWERTY block below. QKeyCodes from np1501/keymap.yaml.",
+  "name": "NP1501",
+  "screen": [320, 240],
+  "key-size": [36, 26],
+  "spacing": 4,
+  "root": { "vbox": [
+    { "hbox": [
+      { "vbox": [
+        { "key": "f12", "label": "Power", "size": [60, 26],
+          "comment": "pin 0; the USB/charge/SD pins are status inputs, not keys" },
+        "stretch",
+        { "dpad": { "up": "up", "right": "right", "down": "down", "left": "left" } },
+        "stretch"
+      ] },
+      "stretch",
+      "screen",
+      "stretch",
+      { "vbox": [
+        "stretch",
+        { "vbox": [
+          { "key": "esc", "label": "Back", "size": [64, 26],
+            "comment": "device C: same key as 返回" },
+          { "key": "pgup", "label": "PgUp", "size": [64, 26] },
+          { "key": "pgdn", "label": "PgDown", "size": [64, 26] },
+          { "key": "ret", "label": "Enter", "size": [64, 26],
+            "comment": "device G: same key as 输入" }
+        ], "spacing": 4 },
+        "stretch"
+      ] }
+    ] },
+    { "hbox": [
+      "stretch",
+      { "grid": [
+        { "row": 0, "col": 0, "key": "q", "label": "Q", "sub": "1" },
+        { "row": 0, "col": 1, "key": "w", "label": "W", "sub": "2" },
+        { "row": 0, "col": 2, "key": "e", "label": "E", "sub": "3" },
+        { "row": 0, "col": 3, "key": "r", "label": "R", "sub": "4" },
+        { "row": 0, "col": 4, "key": "t", "label": "T", "sub": "5" },
+        { "row": 0, "col": 5, "key": "y", "label": "Y", "sub": "6" },
+        { "row": 0, "col": 6, "key": "u", "label": "U", "sub": "7" },
+        { "row": 0, "col": 7, "key": "i", "label": "I", "sub": "8" },
+        { "row": 0, "col": 8, "key": "o", "label": "O", "sub": "9" },
+        { "row": 0, "col": 9, "key": "p", "label": "P", "sub": "0" },
+
+        { "row": 1, "col": 0, "key": "a", "label": "A", "sub": "!" },
+        { "row": 1, "col": 1, "key": "s", "label": "S", "sub": "@" },
+        { "row": 1, "col": 2, "key": "d", "label": "D", "sub": "#" },
+        { "row": 1, "col": 3, "key": "f", "label": "F", "sub": "%" },
+        { "row": 1, "col": 4, "key": "g", "label": "G", "sub": "," },
+        { "row": 1, "col": 5, "key": "h", "label": "H", "sub": "." },
+        { "row": 1, "col": 6, "key": "j", "label": "J", "sub": "*" },
+        { "row": 1, "col": 7, "key": "k", "label": "K", "sub": "(" },
+        { "row": 1, "col": 8, "key": "l", "label": "L", "sub": ")" },
+
+        { "row": 2, "col": 0, "rowspan": 2, "key": "esc", "label": "返回" },
+        { "row": 2, "col": 1, "key": "z", "label": "Z", "sub": "<" },
+        { "row": 2, "col": 2, "key": "x", "label": "X", "sub": ">" },
+        { "row": 2, "col": 3, "key": "c", "label": "C", "sub": "/" },
+        { "row": 2, "col": 4, "key": "v", "label": "V", "sub": "?" },
+        { "row": 2, "col": 5, "key": "b", "label": "B", "sub": ":" },
+        { "row": 2, "col": 6, "key": "n", "label": "N", "sub": ";" },
+        { "row": 2, "col": 7, "key": "m", "label": "M", "sub": "\\" },
+        { "row": 2, "col": 8, "key": "apostrophe", "label": "'", "sub": "\"" },
+        { "row": 2, "col": 9, "rowspan": 2, "key": "ret", "label": "输入" },
+
+        { "row": 3, "col": 1, "key": "shift", "label": "SHIFT",
+          "toggle": true, "layer": true },
+        { "row": 3, "col": 2, "key": "menu", "label": "目录" },
+        { "row": 3, "col": 3, "key": "f3", "label": "输入法" },
+        { "row": 3, "col": 4, "colspan": 2, "key": "spc", "label": "空格" },
+        { "row": 3, "col": 6, "key": "caps_lock", "label": "Caps" },
+        { "row": 3, "col": 7, "key": "backspace", "label": "删除" },
+        { "row": 3, "col": 8, "key": "f2", "label": "发音" }
+      ], "margin": 8 },
+      "stretch"
+    ] }
+  ] }
+}

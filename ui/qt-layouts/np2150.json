@@ -1,0 +1,91 @@
+{
+  "comment": [
+    "NP2150: 480x272 screen above a slide-out keyboard (wiki NP2150-Gallery).",
+    "Keycodes from the vendor kernel's I2C ScanKBD 8x8 matrix table and the",
+    "vendor libqte keyM table (Linux keycode -> Qt key): 目录 KEY_F1 (Qt Menu),",
+    "帮助 KEY_VOLUMEUP (Qt Help), 发音 KEY_F2, 输入法 KEY_F5, ▲/▼ PgUp/PgDn,",
+    "the ,\" key KEY_APOSTROPHE. The bottom-edge volume rocker (KEY_SCALE /",
+    "KEY_KPCOMMA, Qt F31/F32) has no keycap: neither code survives noah-virt's",
+    "usb-kbd keypad (KEY_SCALE has no QKeyCode, kp_comma arrives as",
+    "KEY_RIGHTMETA). Which printed key 发音/输入法 is (F2/F5) is inferred from",
+    "the NP1501 convention; the I2C scan chip is not modelled in the full-sim",
+    "machine yet."
+  ],
+  "name": "NP2150",
+  "screen": [480, 272],
+  "key-size": [36, 26],
+  "spacing": 4,
+  "root": { "vbox": [
+    { "hbox": [ "stretch", "screen", "stretch" ] },
+    { "hbox": [
+      "stretch",
+      { "vbox": [
+        { "key": "f1", "label": "目录", "size": [40, 26] },
+        "stretch",
+        { "dpad": { "up": "up", "right": "right", "down": "down", "left": "left" },
+          "size": 56 },
+        "stretch",
+        { "key": "f2", "label": "发音", "size": [40, 26] }
+      ], "spacing": 4 },
+      { "spacer": [8, 1] },
+      { "vbox": [
+        { "grid": [
+          { "row": 0, "col": 0, "key": "1", "label": "1", "size": [36, 20] },
+          { "row": 0, "col": 1, "key": "2", "label": "2", "size": [36, 20] },
+          { "row": 0, "col": 2, "key": "3", "label": "3", "size": [36, 20] },
+          { "row": 0, "col": 3, "key": "4", "label": "4", "size": [36, 20] },
+          { "row": 0, "col": 4, "key": "5", "label": "5", "size": [36, 20] },
+          { "row": 0, "col": 5, "key": "6", "label": "6", "size": [36, 20] },
+          { "row": 0, "col": 6, "key": "7", "label": "7", "size": [36, 20] },
+          { "row": 0, "col": 7, "key": "8", "label": "8", "size": [36, 20] },
+          { "row": 0, "col": 8, "key": "9", "label": "9", "size": [36, 20] },
+          { "row": 0, "col": 9, "key": "0", "label": "0", "size": [36, 20] },
+
+          { "row": 1, "col": 0, "key": "q", "label": "Q" },
+          { "row": 1, "col": 1, "key": "w", "label": "W" },
+          { "row": 1, "col": 2, "key": "e", "label": "E" },
+          { "row": 1, "col": 3, "key": "r", "label": "R" },
+          { "row": 1, "col": 4, "key": "t", "label": "T" },
+          { "row": 1, "col": 5, "key": "y", "label": "Y" },
+          { "row": 1, "col": 6, "key": "u", "label": "U" },
+          { "row": 1, "col": 7, "key": "i", "label": "I" },
+          { "row": 1, "col": 8, "key": "o", "label": "O" },
+          { "row": 1, "col": 9, "key": "p", "label": "P" },
+
+          { "row": 2, "col": 0, "key": "a", "label": "A", "sub": "!" },
+          { "row": 2, "col": 1, "key": "s", "label": "S", "sub": "@" },
+          { "row": 2, "col": 2, "key": "d", "label": "D", "sub": "#" },
+          { "row": 2, "col": 3, "key": "f", "label": "F", "sub": "%" },
+          { "row": 2, "col": 4, "key": "g", "label": "G", "sub": "," },
+          { "row": 2, "col": 5, "key": "h", "label": "H", "sub": "." },
+          { "row": 2, "col": 6, "key": "j", "label": "J", "sub": "*" },
+          { "row": 2, "col": 7, "key": "k", "label": "K", "sub": "(" },
+          { "row": 2, "col": 8, "key": "l", "label": "L", "sub": ")" },
+          { "row": 2, "col": 9, "key": "pgup", "label": "▲" },
+
+          { "row": 3, "col": 0, "key": "shift", "label": "Shift",
+            "toggle": true, "layer": true },
+          { "row": 3, "col": 1, "key": "z", "label": "Z", "sub": "<" },
+          { "row": 3, "col": 2, "key": "x", "label": "X", "sub": ">" },
+          { "row": 3, "col": 3, "key": "c", "label": "C", "sub": "/" },
+          { "row": 3, "col": 4, "key": "v", "label": "V", "sub": "?" },
+          { "row": 3, "col": 5, "key": "b", "label": "B", "sub": ":" },
+          { "row": 3, "col": 6, "key": "n", "label": "N", "sub": ";" },
+          { "row": 3, "col": 7, "key": "m", "label": "M", "sub": "\\" },
+          { "row": 3, "col": 8, "key": "apostrophe", "label": ",", "sub": "\"" },
+          { "row": 3, "col": 9, "key": "pgdn", "label": "▼" }
+        ] },
+        { "hbox": [
+          { "key": "esc", "label": "返回", "size": [56, 26] },
+          { "key": "volumeup", "label": "帮助", "size": [44, 26] },
+          { "key": "f5", "label": "输入法", "size": [48, 26] },
+          { "key": "spc", "label": "空格", "size": [92, 26] },
+          { "key": "caps_lock", "label": "Caps", "size": [44, 26] },
+          { "key": "backspace", "label": "删除", "size": [44, 26] },
+          { "key": "ret", "label": "输入", "size": [44, 26] }
+        ], "spacing": 4 }
+      ], "spacing": 4 },
+      "stretch"
+    ] }
+  ] }
+}

@@ -1483,6 +1483,23 @@
   'data'    : { '*grab-mod'   : 'HotKeyMod' } }
 
 ##
+# @DisplayQt:
+#
+# Qt display options.
+#
+# @layout: Path of a JSON file describing the window around the guest
+#     screen: the device keys (keycaps, D-pads, key grids), their
+#     QKeyCodes and placement, and the nominal screen size.  Without
+#     it the window shows the guest screen only.  See
+#     ui/qt-layouts/README.md.
+#
+# Since: 11.1
+##
+{ 'struct'  : 'DisplayQt',
+  'data'    : { '*layout'    : 'str' },
+  'if'      : 'CONFIG_QT' }
+
+##
 # @DisplayType:
 #
 # Display (user interface) type.
@@ -1570,7 +1587,8 @@
       'egl-headless': { 'type': 'DisplayEGLHeadless',
                         'if': 'CONFIG_OPENGL' },
       'dbus': { 'type': 'DisplayDBus', 'if': 'CONFIG_DBUS_DISPLAY' },
-      'sdl': { 'type': 'DisplaySDL', 'if': 'CONFIG_SDL' }
+      'sdl': { 'type': 'DisplaySDL', 'if': 'CONFIG_SDL' },
+      'qt': { 'type': 'DisplayQt', 'if': 'CONFIG_QT' }
   }
 }
 

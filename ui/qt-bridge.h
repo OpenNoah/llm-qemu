@@ -69,7 +69,7 @@ enum {
  * Qt application (implemented in qt-gui.cpp; created and destroyed from
  * the QEMU main thread).
  */
-void qt_bridge_gui_start(void);
+bool qt_bridge_gui_start(const char *layout, char **err);
 
 /*
  * Pump pending Qt events. Called from the QEMU main loop after each poll
