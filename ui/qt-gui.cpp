@@ -312,8 +312,8 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale)
       *         the guest image (all of the middle row's surplus
       *         space goes to it) | the 4 keys right of the screen
       *         (the device's C/A/B/G, printed
-      *         Back/PgUp/PgDown/Enter; C/G duplicate 返回/输入 so
-      *         the keymap sends them as Fn keys F5/F4; the round
+      *         Back/PgUp/PgDown/Enter; C/G duplicate 返回/输入 and
+      *         send the same Esc/Return; the round
       *         element among them is decoration), centered
       *         vertically by stretches;
       *   bottom (an HBox): the bottom-shell QWERTY block

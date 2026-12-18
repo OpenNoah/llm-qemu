@@ -9,8 +9,8 @@
  *
  *   - qt_keypad_top_keys(): the 4 keys right of the screen on the top
  *     shell — the device's C/A/B/G, printed Back/PgUp/PgDown/Enter;
- *     C and G duplicate the bottom shell's 返回/输入, so the keymap
- *     sends them as Fn keys (F5/F4); the round element among them on
+ *     C and G duplicate the bottom shell's 返回/输入 and send the
+ *     same Esc/Return; the round element among them on
  *     the device is decoration, not a key;
  *   - QtDpad: the round 4-directional key of the top shell — the
  *     keymap's Right/Down/Left/Up "(Top)" keys (one physical button,
@@ -252,8 +252,8 @@ private:
 /*
  * The 4 keys right of the screen on the top shell, printed
  * Back/PgUp/PgDown/Enter like the device's C/A/B/G letters (C and G
- * duplicate the bottom shell's 返回/输入, so the keymap sends them
- * as Fn keys F5/F4; the round element among them on the device is
+ * duplicate the bottom shell's 返回/输入 and send the same
+ * Esc/Return; the round element among them on the device is
  * decoration, not a key). The device's corner C/A/B/G letters are
  * not rendered, and the keys have no symbol layer (the Shift toggle
  * does not touch them). A column widget for the display window's

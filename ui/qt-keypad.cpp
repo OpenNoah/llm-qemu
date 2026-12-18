@@ -26,8 +26,8 @@
  *
  *  - qt_keypad_top_keys(): the 4 keys right of the screen on the top
  *    shell, printed Back/PgUp/PgDown/Enter like the device's C/A/B/G;
- *    C and G duplicate the bottom shell's 返回/输入, so the keymap
- *    sends them as Fn keys (F5/F4) — the round element among them on
+ *    C and G duplicate the bottom shell's 返回/输入 and send the
+ *    same Esc/Return — the round element among them on
  *    the device is decoration, not a key.
  *
  * The symbol layer works like on the device: the SHIFT keycap is a
@@ -598,10 +598,12 @@ void QtKeypad::paintEvent(QPaintEvent *ev)
  * The 4 keys right of the screen on the top shell, printed
  * Back/PgUp/PgDown/Enter like the device's C/A/B/G (the round element
  * among them is decoration, not a key, so it is not rendered). Back
- * and Enter duplicate the bottom shell's 返回/输入, and the matrix
- * keypad's qcode lookup takes the first match — so the keymap sends
- * the duplicates as Fn keys (f5/f4) while the keycaps keep printing
- * Back/Enter; PgUp/PgDown are what they print. Unlike the QWERTY
+ * and Enter duplicate the bottom shell's 返回/输入 and send the same
+ * Esc/Return. (The full-sim tree sends them as F5/F4 so its matrix
+ * keypad, whose qcode lookup takes the first match, can address the
+ * duplicate positions; noah-virt's guest keyboard is usb-kbd, which
+ * hands F5/F4 to the guest verbatim and qpe ignores them, so the keys
+ * did nothing here.) PgUp/PgDown are what they print. Unlike the QWERTY
  * block, these keys have no symbol layer — the Shift toggle does not
  * touch them (they are created outside the QtKeypad block, whose
  * set_symbol_layer only reaches its own keycaps). The display
@@ -610,10 +612,10 @@ void QtKeypad::paintEvent(QPaintEvent *ev)
  */
 struct TopKey { const char *label; int qcode; };
 static const TopKey top_keys[] = {
-    { "Back",   Q_KEY_CODE_F5 },   /* device C: prints Back, sends F5 */
+    { "Back",   Q_KEY_CODE_ESC },  /* device C: same key as 返回 */
     { "PgUp",   Q_KEY_CODE_PGUP },
     { "PgDown", Q_KEY_CODE_PGDN },
-    { "Enter",  Q_KEY_CODE_F4 },   /* device G: prints Enter, sends F4 */
+    { "Enter",  Q_KEY_CODE_RET },  /* device G: same key as 输入 */
 };
 
 QWidget *qt_keypad_top_keys(int idx, QWidget *parent)
