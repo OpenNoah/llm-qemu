@@ -357,16 +357,8 @@ static void jz4740_ipu_write(void *opaque, hwaddr addr, uint64_t val64,
         uint32_t old = s->ctrl;
 
         if (val & CTRL_IPU_RST) {
-            /*
-             * IPU_RST resets the unit's internal state (control and
-             * status); the frame, format, LUT and CSC registers keep the
-             * values software programmed. The vendor libAbstractLayer
-             * scaler (NP6800 eye-exercise movies) writes Y/U/V and then
-             * issues IPU_RST before the rest of its setup, and a full
-             * register reset here left the source planes at address 0.
-             */
-            s->ctrl = 0;
-            s->status = 0;
+            /* resets every software visible register at once */
+            jz4740_ipu_reset_regs(s);
             break;
         }
         s->ctrl = val & CTRL_RW_MASK;
