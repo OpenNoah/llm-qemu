@@ -108,6 +108,7 @@ typedef struct NoahVirtModel {
     uint32_t panel_width;
     uint32_t panel_height;
     pixman_format_code_t panel_format;  /* panel/LCDC pixel format */
+    bool ipu_jz4750;         /* JZ4750-based: JZ4750 IPU register layout */
 } NoahVirtModel;
 
 /*
@@ -155,6 +156,8 @@ static const NoahVirtModel noah_virt_models[] = {
         .panel_width  = 800,   /* 800x480 panel, vendor native mode */
         .panel_height = 480,
         .panel_format = PIXMAN_r5g6b5, /* RGB565 per OpenNoah wiki */
+        .ipu_jz4750   = true,  /* JZ4750 SoC; the vendor scaler
+                                * (libAbstractLayer) programs its IPU */
     },
     {
         .name         = "np1380",
@@ -824,10 +827,11 @@ static void noah_virt_mach_init(MachineState *machine)
                            cpu->env.irq[virtio_irqs[i]]);
     }
 
-    /* JZ4740 IPU, above RAM where -m reaches its address */
+    /* JZ4740/JZ4750 IPU, above RAM where -m reaches its address */
     {
         DeviceState *ipu = qdev_new(TYPE_JZ4740_IPU);
 
+        qdev_prop_set_bit(ipu, "jz4750", s->model->ipu_jz4750);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(ipu), &error_fatal);
         memory_region_add_subregion_overlap(sys_mem,
                 memmap[NOAH_VIRT_IPU].base,
