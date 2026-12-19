@@ -5809,8 +5809,187 @@ IOCTLEntry ioctl_entries[] = {
 
 /* ??? Implement proper locking for ioctls.  */
 /* do_ioctl() Must return target values and target errnos. */
+
+/* ------------------------------------------------------------------ */
+/* OSS /dev/dsp emulation: the guest's audio output is fed straight into
+ * the host ALSA device from inside qemu-user (dlopen'd at runtime, no
+ * helper process).  Only the ioctls a simple OSS player uses are
+ * honoured; unknown ones return success.                              */
+#ifdef __linux__
+#include <fcntl.h>
+#if defined(HAVE_ALSA)
+#include "qte-dsp-alsa.h"
+#endif
+#ifdef HAVE_PW
+#include "qte-dsp-pw.h"
+#endif
+
+struct dsp_slot {
+    int fd;
+    bool live;
+    void *pcm;
+    int rate, channels, fmt;
+    bool configured;
+};
+static struct dsp_slot g_dsp[8];
+#if defined(HAVE_ALSA)
+
+static bool dsp_is(int fd)
+{
+    /* identity-based (st_dev/st_ino of /dev/null): the fd table does not
+     * survive the execve trap that re-launches guest binaries */
+    struct stat fst, bst;
+    if (fstat(fd, &fst) < 0 || stat("/dev/null", &bst) < 0) return false;
+    return fst.st_dev == bst.st_dev && fst.st_ino == bst.st_ino;
+}
+
+static struct dsp_slot *dsp_find(int fd)
+{
+    for (int i = 0; i < 8; i++)
+        if (g_dsp[i].live && g_dsp[i].fd == fd) return &g_dsp[i];
+    for (int i = 0; i < 8; i++) {
+        if (!g_dsp[i].live) {
+            g_dsp[i] = (struct dsp_slot){ fd, true, NULL, 24000, 2, 2, false };
+            return &g_dsp[i];
+        }
+    }
+    return NULL;
+}
+
+static int dsp_open(void)
+{
+    fprintf(stderr, "qemu-dsp: UNCOND open\n");
+    int fd = open("/dev/null", O_WRONLY);
+    if (fd < 0) return fd;
+    for (int i = 0; i < 8; i++) {
+        if (!g_dsp[i].live) {
+            g_dsp[i] = (struct dsp_slot){ fd, true, NULL, 24000, 2, 2, false };
+            return fd;
+        }
+    }
+    close(fd);
+    return -TARGET_ENOSPC;
+}
+
+static int dsp_write(int fd, const void *buf, int len)
+{
+    fprintf(stderr, "qemu-dsp: UNCOND write fd=%d len=%d slotrate=%d\n", fd, len, g_dsp[0].rate);
+    if (dsp_is(fd)) {
+        {
+            struct dsp_slot *s = dsp_find(fd);
+            if (s) {
+#ifdef HAVE_PW
+            fprintf(stderr, "qemu-dsp: pw hook rate=%d ch=%d fmt=%d\n",
+                    s->rate, s->channels, s->fmt);
+            if (qte_dsp_pw_write(buf, len, s->rate, s->channels))
+                return len;
+#endif
+            if (!s->configured) {
+                s->pcm = qte_dsp_alsa_open(s->rate, s->channels, s->fmt);
+                if (!s->pcm) return -TARGET_ENODEV;
+                s->configured = true;
+            }
+            const int bps = s->fmt == 1 ? 1 : (s->fmt == 4 ? 4 : 2);
+            const unsigned long frames =
+                (unsigned long)len / ((unsigned)(bps * s->channels));
+            if (!frames) return 0;
+            long w = qte_dsp_alsa_write(s->pcm, buf, frames);
+            if (w < 0) return -TARGET_EIO;
+            if (getenv("QTE_DSP_DEBUG"))
+                fprintf(stderr, "qemu-dsp: %ld frames @%dHz %uch\n",
+                        w, s->rate, s->channels);
+            return (int)w * bps * s->channels;
+            }
+        }
+    }
+    return -TARGET_EBADF;
+}
+
+static int dsp_close(int fd)
+{
+    if (dsp_is(fd)) {
+        struct dsp_slot *s = dsp_find(fd);
+        if (s) {
+            qte_dsp_alsa_close(s->pcm);
+            s->live = false;
+            close(fd);
+            return 0;
+        }
+    }
+    return -TARGET_EBADF;
+}
+
+static int dsp_ioctl(int fd, int cmd, abi_long arg)
+{
+    if (!dsp_is(fd)) return -TARGET_EBADF;
+    struct dsp_slot *s = dsp_find(fd);
+    if (!s) return -TARGET_EBADF;
+    switch (cmd & 0xff) {
+    case 0: /* SNDCTL_DSP_RESET */
+        qte_dsp_alsa_prepare(s->pcm);
+        return 0;
+    case 2: { /* SPEED */
+        void *pu = lock_user(VERIFY_READ, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        int v = *(int *)pu;
+        unlock_user(pu, arg, 0);
+        if (v > 0) { s->rate = v; s->configured = false; }
+        return 0;
+    }
+    case 3: { /* STEREO */
+        void *pu = lock_user(VERIFY_READ, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        int v = *(int *)pu;
+        unlock_user(pu, arg, 0);
+        s->channels = v ? 2 : 1;
+        s->configured = false;
+        return 0;
+    }
+    case 4: { /* GETBLKSIZE */
+        void *pu = lock_user(VERIFY_WRITE, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        *(int *)pu = 4096;
+        unlock_user(pu, arg, 4);
+        return 0;
+    }
+    case 5: { /* SETFMT */
+        void *pu = lock_user(VERIFY_READ, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        int v = *(int *)pu;
+        unlock_user(pu, arg, 0);
+        if (v == 1 || v == 2 || v == 4) { s->fmt = v; s->configured = false; }
+        return 0;
+    }
+    case 6: { /* CHANNELS */
+        void *pu = lock_user(VERIFY_READ, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        int v = *(int *)pu;
+        unlock_user(pu, arg, 0);
+        if (v > 0) { s->channels = v; s->configured = false; }
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+#else /* !HAVE_ALSA */
+
+static bool dsp_is(int fd) { (void)fd; return false; }
+static int dsp_open(void) { return -TARGET_ENOSYS; }
+static int dsp_write(int fd, const void *b, int n) { (void)fd; (void)b; return n; }
+static int dsp_close(int fd) { (void)fd; return -TARGET_EBADF; }
+static int dsp_ioctl(int fd, int c, abi_long a) { (void)c; (void)a; return -TARGET_EBADF; }
+
+#endif /* HAVE_ALSA */
+
+#endif /* __linux__ */
+
 static abi_long do_ioctl(int fd, int cmd, abi_long arg)
 {
+#ifdef __linux__
+    if (dsp_is(fd)) return dsp_ioctl(fd, cmd, arg);
+#endif
     const IOCTLEntry *ie;
     const argtype *arg_type;
     abi_long ret;
@@ -10510,6 +10689,15 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         }
         return ret;
     case TARGET_NR_write:
+#ifdef __linux__
+        if (dsp_is(arg1)) {
+            if (!(p = lock_user(VERIFY_READ, arg2, arg3, 1)))
+                return -TARGET_EFAULT;
+            ret = dsp_write(arg1, p, arg3);
+            unlock_user(p, arg2, 0);
+            return ret;
+        }
+#endif
         if (arg2 == 0 && arg3 == 0) {
             return get_errno(safe_write(arg1, 0, 0));
         }
@@ -10533,6 +10721,13 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_open:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
+#ifdef __linux__
+        if (strcmp(p, "/dev/dsp") == 0 || strcmp(p, "/dev/dsp0") == 0 ||
+            strcmp(p, "/dev/audio") == 0) {
+            unlock_user(p, arg1, 0);
+            return dsp_open();
+        }
+#endif
         ret = get_errno(do_guest_openat(cpu_env, AT_FDCWD, p,
                                   target_to_host_bitmask(arg2, fcntl_flags_tbl),
                                   arg3, true));
@@ -10543,6 +10738,13 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_openat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
+#ifdef __linux__
+        if (strcmp(p, "/dev/dsp") == 0 || strcmp(p, "/dev/dsp0") == 0 ||
+            strcmp(p, "/dev/audio") == 0) {
+            unlock_user(p, arg2, 0);
+            return dsp_open();
+        }
+#endif
         ret = get_errno(do_guest_openat(cpu_env, arg1, p,
                                   target_to_host_bitmask(arg3, fcntl_flags_tbl),
                                   arg4, true));
@@ -10593,6 +10795,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         return get_errno(pidfd_getfd(arg1, arg2, arg3));
 #endif
     case TARGET_NR_close:
+#ifdef __linux__
+        if (dsp_is(arg1)) { dsp_close(arg1); return 0; }
+#endif
         fd_trans_unregister(arg1);
         return get_errno(close(arg1));
 #if defined(__NR_close_range) && defined(TARGET_NR_close_range)

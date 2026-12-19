@@ -57,6 +57,21 @@ if qte_gui_pc.found()
   else
     message('QTE GUI: Qt6 not found, qte-gui.cpp disabled (no-op hooks)')
   endif
+
+alsa_dep = dependency('alsa', required: false)
+if alsa_dep.found()
+  linux_user_ss.add(files('qte-dsp-alsa.c'))
+  linux_user_ss.add(declare_dependency(dependencies: alsa_dep,
+                                       compile_args: ['-DHAVE_ALSA=1']))
+  message('QTE DSP: ALSA headers found, /dev/dsp emulation enabled')
+endif
+pw_dep = dependency('libpipewire-0.3', required: false)
+if pw_dep.found()
+  linux_user_ss.add(files('qte-dsp-pw.c'))
+  linux_user_ss.add(declare_dependency(dependencies: pw_dep,
+                                       compile_args: ['-DHAVE_PW=1']))
+  message('QTE DSP: PipeWire backend enabled')
+endif
 else
   message('QTE GUI: pkg-config missing, qte-gui.cpp disabled')
 endif
