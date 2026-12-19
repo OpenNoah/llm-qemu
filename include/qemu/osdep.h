@@ -133,6 +133,17 @@ QEMU_EXTERN_C int daemon(int, int);
 #include <setjmp.h>
 #include <signal.h>
 
+#if defined(__SWITCH__)
+/*
+ * Nintendo Switch (libnx) target: newlib/devkitA64 compatibility
+ * shims — sigsetjmp/siglongjmp mapping (ucontext.h), mmap family
+ * (sys/mman.h), poll() (poll.h) and the iovec/vectored-I/O header
+ * (sys/uio.h). The implementations live in switch/compat (libnxcompat).
+ * Must come after <setjmp.h> (the sigsetjmp mapping uses setjmp).
+ */
+#include <nx-compat.h>
+#endif
+
 /*
  * Avoid conflict with linux/arch/powerpc/include/uapi/asm/elf.h, included
  * from <asm/sigcontext.h>, but we might as well do this unconditionally.
@@ -178,7 +189,14 @@ QEMU_EXTERN_C int daemon(int, int);
 #include "system/os-win32.h"
 #endif
 
-#if defined(CONFIG_POSIX) && !defined(EMSCRIPTEN)
+#if defined(CONFIG_SWITCH)
+/*
+ * Nintendo Switch (libnx) target: newlib has no socket/net headers, so
+ * os-posix.h (which includes them) cannot be used. os-switch.h is the
+ * forked minimal osdep for this target (see switch/README.md).
+ */
+#include "system/os-switch.h"
+#elif defined(CONFIG_POSIX) && !defined(EMSCRIPTEN)
 #include "system/os-posix.h"
 #endif
 
@@ -847,6 +865,31 @@ static inline void qemu_thread_jit_execute(void)
 static inline void qemu_thread_jit_write(void)
 {
     pthread_jit_write_protect_np(false);
+}
+#elif defined(__SWITCH__)
+/*
+ * Horizon JIT: the TCG code buffer is a libnx jit.h region (jitCreate
+ * gives RW + RX aliases of the same physical pages).  Write/execute
+ * phases toggle permissions through the kernel — implemented in
+ * switch/os/os-switch.c (state-tracked, mutexed).  The buffer comes
+ * from nx_jit_alloc_code_buffer() in tcg/region.c's Switch path, with
+ * tcg_splitwx_diff = rx - rw so QEMU's existing split-W^X machinery
+ * emits via the RW alias and executes via the RX alias
+ * (tb->tc.ptr = tcg_splitwx_to_rx(...)).
+ */
+void nx_jit_transition_writable(void);
+void nx_jit_transition_executable(void);
+int nx_jit_alloc_code_buffer(size_t size, void **rw_addr,
+                             uintptr_t *rx_diff);
+
+static inline void qemu_thread_jit_write(void)
+{
+    nx_jit_transition_writable();
+}
+
+static inline void qemu_thread_jit_execute(void)
+{
+    nx_jit_transition_executable();
 }
 #else
 static inline void qemu_thread_jit_write(void) {}

@@ -98,6 +98,17 @@ static uint64_t ingenic_nand_io_read(void *opaque, hwaddr addr, unsigned size)
     uint32_t bank = nand->cs;
     uint64_t data = 0;
 
+#ifdef __SWITCH__
+    {
+        static int nand_probe;
+        if (nand_probe++ < 3) {
+            fprintf(stderr, "nand: guest MMIO read #%d addr=%#x size=%u\n",
+                    nand_probe, addr, size);
+            fflush(stderr);
+        }
+    }
+#endif
+
     if (unlikely(!nand)) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: Bank %"PRIu32" no media\n", __func__, bank);
         qmp_stop(NULL);

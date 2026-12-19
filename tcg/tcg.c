@@ -794,6 +794,25 @@ static int tcg_out_pool_finalize(TCGContext *s)
         return 0;
     }
 
+#ifdef __SWITCH__
+    {
+        /* Crash #7: the pool slot TB#1 calls through holds garbage;
+         * dump every pool entry (value + referring instruction) as it
+         * is finalized. */
+        static int pool_n;
+        TCGLabelPoolData *q;
+        for (q = p; q != NULL; q = q->next) {
+            if (pool_n++ < 8) {
+                fprintf(stderr,
+                        "tcg: pool #%d nlong=%u data0=%#llx label=%p\n",
+                        pool_n, q->nlong,
+                        (unsigned long long)q->data[0], (void *)q->label);
+                fflush(stderr);
+            }
+        }
+    }
+#endif
+
     /*
      * ??? Round up to qemu_icache_linesize, but then do not round
      * again when allocating the next TranslationBlock structure.
@@ -2511,6 +2530,29 @@ static void tcg_gen_callN(void *func, TCGHelperInfo *info,
         init_call_layout(info);
         g_once_init_leave(HELPER_INFO_INIT(info), HELPER_INFO_INIT_VAL(info));
     }
+
+#ifdef __SWITCH__
+    {
+        /* Crash #7: TB#1's helper call ends in the code cache calling
+         * through a garbage pointer.  Dump the func/info pointers at
+         * translation time (and the NRO base via &tcg_gen_callN /
+         * &tcg_init_ctx) to find where the value comes from. */
+        static int calln_n;
+        if (calln_n++ < 6) {
+            fprintf(stderr,
+                    "tcg: callN #%d func=%p info=%p ifunc=%p no=%d ni=%d"
+                    " init=%lu self=%p initctx=%p ctx=%p\n",
+                    calln_n, func, (void *)info,
+                    info ? info->func : NULL,
+                    info ? (int)info->nr_out : -1,
+                    info ? (int)info->nr_in : -1,
+                    info ? (unsigned long)info->init : 0,
+                    (void *)tcg_gen_callN, (void *)&tcg_init_ctx,
+                    (void *)tcg_ctx);
+            fflush(stderr);
+        }
+    }
+#endif
 
     total_args = info->nr_out + info->nr_in + 2;
     op = tcg_op_alloc(INDEX_op_call, total_args);
@@ -5879,6 +5921,21 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
     const TCGHelperInfo *info = tcg_call_info(op);
     TCGRegSet allocated_regs = s->reserved_regs;
     int i;
+
+#ifdef __SWITCH__
+    {
+        static int rac_n;
+        if (rac_n++ < 6) {
+            fprintf(stderr,
+                    "tcg: regcall #%d func=%p info=%p o=%d i=%d nargs=%d"
+                    " life=%u\n",
+                    rac_n, tcg_call_func(op), (void *)info,
+                    TCGOP_CALLO(op), TCGOP_CALLI(op), (int)op->nargs,
+                    (unsigned)arg_life);
+            fflush(stderr);
+        }
+    }
+#endif
 
     /*
      * Move inputs into place in reverse order,

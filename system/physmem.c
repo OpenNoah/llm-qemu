@@ -3197,6 +3197,19 @@ bool prepare_mmio_access(MemoryRegion *mr)
 {
     bool release_lock = false;
 
+#ifdef SWITCH_DEBUG_PROBES
+    {
+        static unsigned pma_n;
+        pma_n++;
+        if (pma_n <= 128 || (pma_n & 0x3FF) == 0) {
+            fprintf(stderr, "mmio: prep #%u mr=%s lockless=%d bql=%d\n",
+                    pma_n, memory_region_name(mr),
+                    (int)mr->lockless_io, (int)bql_locked());
+            fflush(stderr);
+        }
+    }
+#endif
+
     if (!bql_locked() && !mr->lockless_io) {
         bql_lock();
         release_lock = true;

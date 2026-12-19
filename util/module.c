@@ -15,7 +15,9 @@
 
 #include "qemu/osdep.h"
 #ifdef CONFIG_MODULES
+#ifndef __SWITCH__
 #include <gmodule.h>
+#endif
 #endif
 #include "qemu/queue.h"
 #include "qemu/module.h"
@@ -154,6 +156,7 @@ static bool module_check_arch(const QemuModinfo *modinfo)
  *
  * Return value:   true on success, false on error, and errp will be set.
  */
+#ifndef __SWITCH__
 static bool module_load_dso(const char *fname, bool export_symbols,
                             Error **errp)
 {
@@ -198,6 +201,16 @@ static bool module_load_dso(const char *fname, bool export_symbols,
     }
     return true;
 }
+#else
+static bool module_load_dso(const char *fname, bool export_symbols,
+                            Error **errp)
+{
+    (void)fname;
+    (void)export_symbols;
+    error_setg(errp, "module loading is not supported on this target");
+    return false;
+}
+#endif
 
 int module_load(const char *prefix, const char *name, Error **errp)
 {
@@ -214,10 +227,17 @@ int module_load(const char *prefix, const char *name, Error **errp)
     const QemuModinfo *modinfo;
     const char **sl;
 
+#ifndef __SWITCH__
     if (!g_module_supported()) {
         error_setg(errp, "%s", "this platform does not support GLib modules");
         return -1;
     }
+#else
+    (void)prefix;
+    (void)name;
+    error_setg(errp, "module loading is not supported on this target");
+    return -1;
+#endif
 
     if (!loaded_modules) {
         loaded_modules = g_hash_table_new(g_str_hash, g_str_equal);

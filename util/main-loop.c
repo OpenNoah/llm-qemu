@@ -36,15 +36,30 @@
 #include "qemu/queue.h"
 #include "qom/object.h"
 
+#ifdef __SWITCH__
+/*
+ * Crash-phase logging for the Switch main loop (stderr is redirected
+ * to a card log by the homebrew launcher).  Hard faults leave no other
+ * trace, so the first few main-loop iterations log every phase; the
+ * last line in the log localizes the fault.  No-op elsewhere.
+ */
+#define ML_LOG(...)  do { fprintf(stderr, __VA_ARGS__); fflush(stderr); } while (0)
+#define ML_ONCE(...)  do { static int ml_once_; if (ml_once_++ < 5) { ML_LOG(__VA_ARGS__); } } while (0)
+#else
+#define ML_LOG(...)  ((void)0)
+#define ML_ONCE(...)  ((void)0)
+#endif
+
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
 
-#ifndef _WIN32
-
-/* If we have signalfd, we mask out the signals we want to handle and then
- * use signalfd to listen for them.  We rely on whatever the current signal
- * handler is to dispatch the signals when we receive them.
+#if !defined(_WIN32) && !defined(__SWITCH__)
+/*
+ * Switch homebrew: no signalfd(2), and the compat poll() shim is
+ * timeout-driven, so main-loop wakeups never need the signal path —
+ * take the same shape as the _WIN32 branch below (qemu_signal_init is
+ * a no-op).
  */
 /*
  * Disable CFI checks.
@@ -169,6 +184,55 @@ void qemu_notify_event(void)
 }
 
 static GArray *gpollfds;
+
+#ifdef __SWITCH__
+/*
+ * noinline + self-contained: the dump must not depend on the caller's
+ * register state (the inline variant's output vanished between two
+ * verified-good log points, which only a self-contained function can
+ * rule out).  Defined after gpollfds.
+ */
+__attribute__((noinline))
+static void ml_poll_debug(void)
+{
+    static int iter;
+    const GPollFD *pf;
+    guint i;
+
+    if (iter < 3) {
+        ML_LOG("mlow:   DBG entered iter=%d @%lldms\n", iter,
+               (long long)(qemu_clock_get_ns(QEMU_CLOCK_HOST) / 1000000));
+    }
+    if (iter++ >= 2) {
+        return;
+    }
+
+    ML_LOG("mlow:   DBG A gpollfds=%p\n", (void *)gpollfds);
+    ML_LOG("mlow:   DBG B data=%p len=%u\n",
+           (void *)gpollfds->data, gpollfds->len);
+
+    pf = (const GPollFD *)gpollfds->data;
+    for (i = 0; i < gpollfds->len; i++) {
+        ML_LOG("mlow:   DBG fd[%u]=%d events=0x%x\n",
+               i, pf[i].fd, pf[i].events);
+    }
+    /* Probe each fd individually: if one poisons poll(), the last
+     * "probe" line printed before the crash names it. */
+    for (i = 0; i < gpollfds->len; i++) {
+        struct pollfd p;
+        int pr;
+
+        p.fd = pf[i].fd;
+        p.events = pf[i].events;
+        p.revents = 0;
+        ML_LOG("mlow:   DBG probing fd %d ...\n", p.fd);
+        pr = poll(&p, 1, 0);
+        ML_LOG("mlow:   DBG probing fd %d -> rc=%d revents=0x%x errno=%d\n",
+               p.fd, pr, (pr >= 0) ? (unsigned)p.revents : 0u, errno);
+    }
+    ML_LOG("mlow:   DBG probes done, proceeding to poll\n");
+}
+#endif
 
 int qemu_init_main_loop(Error **errp)
 {
@@ -314,18 +378,29 @@ static int os_host_main_loop_wait(int64_t timeout)
     g_main_context_acquire(context);
 
     glib_pollfds_fill(&timeout);
+    ML_ONCE("mlow: glib fill done glib_nfds=%d total_nfds=%u data=%p\n",
+            glib_n_poll_fds, gpollfds->len, (void *)gpollfds->data);
 
     main_loop_in_poll = true;
     bql_unlock();
     replay_mutex_unlock();
 
+    ML_ONCE("mlow: polling %u fds timeout_ns=%" PRId64 " @%lldms\n",
+            gpollfds->len, timeout,
+            (long long)(qemu_clock_get_ns(QEMU_CLOCK_HOST) / 1000000));
+#ifdef __SWITCH__
+    ml_poll_debug();
+    ML_ONCE("mlow: calling qemu_poll_ns now\n");
+#endif
     ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, timeout);
+    ML_ONCE("mlow: poll ret=%d\n", ret);
 
     replay_mutex_lock();
     bql_lock();
     main_loop_in_poll = false;
 
     glib_pollfds_poll();
+    ML_ONCE("mlow: glib dispatch done\n");
 
     g_main_context_release(context);
 
@@ -595,6 +670,7 @@ void main_loop_wait(int nonblocking)
     g_array_set_size(gpollfds, 0); /* reset for new iteration */
     /* XXX: separate device handlers from system ones */
     notifier_list_notify(&main_loop_poll_notifiers, &mlpoll);
+    ML_ONCE("ml: poll-notifiers filled nfds=%u\n", gpollfds->len);
 
     if (mlpoll.timeout == UINT32_MAX) {
         timeout_ns = -1;
@@ -605,10 +681,25 @@ void main_loop_wait(int nonblocking)
     timeout_ns = qemu_soonest_timeout(timeout_ns,
                                       timerlistgroup_deadline_ns(
                                           &main_loop_tlg));
+    ML_ONCE("ml: timeout_ns=%" PRId64 "\n", timeout_ns);
 
+#ifdef SWITCH_DEBUG_PROBES
+    {
+        static int mlw_n;
+        mlw_n++;
+        if (mlw_n <= 32 || (mlw_n & 0xFF) == 0) {
+            fprintf(stderr, "main: mlw iter=%d timeout=%" PRId64 " @%lldms\n",
+                    mlw_n, (long long)timeout_ns,
+                    (long long)(qemu_clock_get_ns(QEMU_CLOCK_HOST) / 1000000));
+            fflush(stderr);
+        }
+    }
+#endif
     ret = os_host_main_loop_wait(timeout_ns);
+    ML_ONCE("ml: host wait ret=%d\n", ret);
     mlpoll.state = ret < 0 ? MAIN_LOOP_POLL_ERR : MAIN_LOOP_POLL_OK;
     notifier_list_notify(&main_loop_poll_notifiers, &mlpoll);
+    ML_ONCE("ml: poll-notifiers processed\n");
 
     if (icount_enabled()) {
         /*
@@ -618,6 +709,7 @@ void main_loop_wait(int nonblocking)
         icount_start_warp_timer();
     }
     qemu_clock_run_all_timers();
+    ML_ONCE("ml: timers done\n");
 }
 
 /* Functions to operate on the main QEMU AioContext.  */

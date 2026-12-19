@@ -524,8 +524,19 @@ void monitor_init_qmp(Chardev *chr, bool pretty, Error **errp)
     qemu_chr_fe_set_echo(&mon->common.chr, true);
 
     /* Note: we run QMP monitor in I/O thread when @chr supports that */
+#ifdef __SWITCH__
+    /*
+     * The Switch build is single-threaded and collapses __thread (built
+     * with -D__thread=), so per-thread AIO context storage is impossible:
+     * an IOThread's qemu_set_current_aio_context() would trip the
+     * "!get_my_aiocontext()" assert already armed by the main loop.
+     * Run QMP on the main loop instead.
+     */
+    monitor_data_init(&mon->common, true, false, false);
+#else
     monitor_data_init(&mon->common, true, false,
                       qemu_chr_has_feature(chr, QEMU_CHAR_FEATURE_GCONTEXT));
+#endif
 
     mon->pretty = pretty;
 

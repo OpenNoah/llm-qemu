@@ -30,6 +30,15 @@ static HCRYPTPROV hCryptProv;
 # ifdef CONFIG_GETRANDOM
 #  include <sys/random.h>
 # endif
+# ifdef __SWITCH__
+/*
+ * Switch homebrew: no /dev/urandom and no getrandom(). libnx's csrng
+ * service provides the bytes (switch/services/csrng.h); declared
+ * manually here to keep <switch.h> — and its type-name collisions
+ * with the QEMU headers — out of this translation unit.
+ */
+int32_t csrngGetRandomBytes(void *out, size_t out_size);
+# endif
 /* This is -1 for getrandom(), or a file handle for /dev/{u,}random.  */
 static int fd;
 #endif
@@ -44,6 +53,10 @@ int qcrypto_random_init(Error **errp)
         return -1;
     }
 #else
+# ifdef __SWITCH__
+    /* Nothing to open: qcrypto_random_bytes() goes straight to csrng. */
+    return 0;
+# endif
 # ifdef CONFIG_GETRANDOM
     if (getrandom(NULL, 0, 0) == 0) {
         /* Use getrandom() */
@@ -75,6 +88,13 @@ int qcrypto_random_bytes(void *buf,
         return -1;
     }
 #else
+# ifdef __SWITCH__
+    if (csrngGetRandomBytes(buf, buflen) < 0) {
+        error_setg(errp, "csrngGetRandomBytes failed");
+        return -1;
+    }
+    return 0;
+# endif
 # ifdef CONFIG_GETRANDOM
     if (likely(fd < 0)) {
         while (1) {

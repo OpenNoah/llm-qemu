@@ -937,10 +937,22 @@ static bool main_loop_should_exit(int *status)
     return false;
 }
 
+#ifdef __SWITCH__
+/*
+ * Crash-phase logging for the Switch homebrew app (stderr is
+ * redirected to a log file on the SD card before qemu_init runs).
+ * No-op elsewhere.
+ */
+#define SUB_LOG(...)  do { fprintf(stderr, __VA_ARGS__); fflush(stderr); } while (0)
+#else
+#define SUB_LOG(...)  ((void)0)
+#endif
+
 int qemu_main_loop(void)
 {
     int status = EXIT_SUCCESS;
 
+    SUB_LOG("ml: qemu_main_loop enter\n");
     while (!main_loop_should_exit(&status)) {
         main_loop_wait(false);
     }
@@ -968,33 +980,49 @@ void qemu_init_subsystems(void)
 {
     Error *err = NULL;
 
+    SUB_LOG("sub: line buffering\n");
     os_set_line_buffering();
 
+    SUB_LOG("sub: trace module\n");
     module_call_init(MODULE_INIT_TRACE);
 
+    SUB_LOG("sub: cpu list\n");
     qemu_init_cpu_list();
+    SUB_LOG("sub: cpu loop\n");
     qemu_init_cpu_loop();
+    SUB_LOG("sub: bql lock\n");
     bql_lock();
 
     atexit(qemu_run_exit_notifiers);
 
+    SUB_LOG("sub: qom module\n");
     module_call_init(MODULE_INIT_QOM);
+    SUB_LOG("sub: migration module\n");
     module_call_init(MODULE_INIT_MIGRATION);
 
+    SUB_LOG("sub: runstate\n");
     runstate_init();
+    SUB_LOG("sub: precopy infra\n");
     precopy_infrastructure_init();
+    SUB_LOG("sub: postcopy infra\n");
     postcopy_infrastructure_init();
+    SUB_LOG("sub: monitor globals\n");
     monitor_init_globals();
 
+    SUB_LOG("sub: crypto\n");
     if (qcrypto_init(&err) < 0) {
         error_reportf_err(err, "cannot initialize crypto: ");
         exit(1);
     }
 
+    SUB_LOG("sub: signal handling\n");
     os_setup_early_signal_handling();
 
+    SUB_LOG("sub: bdrv whitelist\n");
     bdrv_init_with_whitelist();
+    SUB_LOG("sub: socket init\n");
     socket_init();
+    SUB_LOG("sub: done\n");
 }
 
 

@@ -147,6 +147,10 @@ void start_switch_fiber_tsan(void **fake_stack_save,
 
 static void coroutine_trampoline(int i0, int i1)
 {
+#ifdef SWITCH_DEBUG_PROBES
+    fprintf(stderr, "co: trampoline enter i0=%d i1=%d\n", i0, i1);
+    fflush(stderr);
+#endif
     union cc_arg arg;
     CoroutineUContext *self;
     Coroutine *co;
@@ -163,6 +167,10 @@ static void coroutine_trampoline(int i0, int i1)
     if (!sigsetjmp(self->env, 0)) {
         CoroutineUContext *leaderp = get_ptr_leader();
 
+#ifdef SWITCH_DEBUG_PROBES
+        fprintf(stderr, "co: trampoline first run, longjmp back\n");
+        fflush(stderr);
+#endif
         start_switch_fiber_asan(&fake_stack_save,
                                 leaderp->stack, leaderp->stack_size);
         start_switch_fiber_tsan(&fake_stack_save, self, true); /* true=caller */
@@ -194,12 +202,25 @@ Coroutine *qemu_coroutine_new(void)
      */
 
     if (getcontext(&uc) == -1) {
+#ifdef __SWITCH__
+        fprintf(stderr, "co: getcontext FAILED\n");
+        fflush(stderr);
+#endif
         abort();
     }
+#ifdef SWITCH_DEBUG_PROBES
+    fprintf(stderr, "co: new getcontext ok\n");
+    fflush(stderr);
+#endif
 
     co = g_malloc0(sizeof(*co));
     co->stack_size = COROUTINE_STACK_SIZE;
     co->stack = qemu_alloc_stack(&co->stack_size);
+#ifdef SWITCH_DEBUG_PROBES
+    fprintf(stderr, "co: new stack=%p size=%zu\n",
+            co->stack, co->stack_size);
+    fflush(stderr);
+#endif
 #ifdef CONFIG_SAFESTACK
     co->unsafe_stack_size = COROUTINE_STACK_SIZE;
     co->unsafe_stack = qemu_alloc_stack(&co->unsafe_stack_size);
@@ -221,6 +242,10 @@ Coroutine *qemu_coroutine_new(void)
     on_new_fiber(co);
     makecontext(&uc, (void (*)(void))coroutine_trampoline,
                 2, arg.i[0], arg.i[1]);
+#ifdef SWITCH_DEBUG_PROBES
+    fprintf(stderr, "co: new makecontext ok\n");
+    fflush(stderr);
+#endif
 
     /* swapcontext() in, siglongjmp() back out */
     if (!sigsetjmp(old_env, 0)) {
@@ -244,7 +269,17 @@ Coroutine *qemu_coroutine_new(void)
 #endif
 
         swapcontext(&old_uc, &uc);
+#ifdef __SWITCH__
+        fprintf(stderr, "co: new swapcontext RETURNED (unexpected)\n");
+        fflush(stderr);
+#endif
     }
+#ifdef SWITCH_DEBUG_PROBES
+    else {
+        fprintf(stderr, "co: new resumed via siglongjmp\n");
+        fflush(stderr);
+    }
+#endif
 
     finish_switch_fiber(fake_stack_save);
 
