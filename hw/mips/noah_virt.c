@@ -18,7 +18,8 @@
  *   - goldfish RTC                    (DT: google,goldfish-rtc)
  *   - sysbus OHCI + 2x usb-kbd/tablet (DT: generic-ohci; keypad +
  *                                      USB keyboard, see below)
- *   - virtio-mmio x3: rootfs blk / audio / net (DT: virtio,mmio)
+ *   - virtio-mmio x4: rootfs blk / udisk blk / audio / net
+ *                                     (DT: virtio,mmio)
  *   - machine-owned framebuffer scanout over a carved-out RAM region
  *     (DT: simple-framebuffer + reserved-memory; guest: simplefb → /dev/fb0)
  *   - JZ4740 IPU at its SoC address 0x13080000 (DT: ingenic,jz4740-ipu;
@@ -255,14 +256,20 @@ static void noah_virt_set_model(Object *obj, const char *name, Error **errp)
 #define NOAH_VIRT_IRQ_UART    2
 #define NOAH_VIRT_IRQ_RTC     3
 #define NOAH_VIRT_IRQ_OHCI    4
-#define NOAH_VIRT_IRQ_VIRTIO0 5   /* slot 0: rootfs (virtio-blk) */
-#define NOAH_VIRT_IRQ_VIRTIO1 6   /* slot 1: audio  (virtio-snd) */
-#define NOAH_VIRT_IRQ_VIRTIO2 0   /* slot 2: network (virtio-net, SW0 pin) */
+/*
+ * virtio-mmio slots. -device virtio-*-device options fill them in command
+ * line order (rootfs blk, udisk blk, sound, net in the launch scripts);
+ * the guest probes them in the same order, so the first blk is vda.
+ */
+#define NOAH_VIRT_IRQ_VIRTIO0 5
+#define NOAH_VIRT_IRQ_VIRTIO1 6
+#define NOAH_VIRT_IRQ_VIRTIO2 0   /* SW0 pin */
+#define NOAH_VIRT_IRQ_VIRTIO3 1   /* SW1 pin */
 
 /* qdev id of the machine device that owns the framebuffer console */
 #define NOAH_VIRT_CONSOLE_ID  "noah-virt"
 
-#define NOAH_VIRT_VIRTIO_SLOTS 3
+#define NOAH_VIRT_VIRTIO_SLOTS 4
 #define NOAH_VIRT_VIRTIO_SIZE  0x200   /* per-slot MMIO window (arm/virt) */
 #define NOAH_VIRT_FB_ALIGN     (64 * KiB)
 #define NOAH_VIRT_DTB_ALIGN    (64 * KiB)
@@ -421,6 +428,7 @@ static void noah_virt_create_fdt(NoahVirtState *s, void *fdt)
 {
     static const int virtio_irqs[NOAH_VIRT_VIRTIO_SLOTS] = {
         NOAH_VIRT_IRQ_VIRTIO0, NOAH_VIRT_IRQ_VIRTIO1, NOAH_VIRT_IRQ_VIRTIO2,
+        NOAH_VIRT_IRQ_VIRTIO3,
     };
     const MemMapEntry *memmap = noah_virt_memmap;
     MachineState *ms = s->mach;
@@ -710,6 +718,7 @@ static void noah_virt_mach_init(MachineState *machine)
 {
     static const int virtio_irqs[NOAH_VIRT_VIRTIO_SLOTS] = {
         NOAH_VIRT_IRQ_VIRTIO0, NOAH_VIRT_IRQ_VIRTIO1, NOAH_VIRT_IRQ_VIRTIO2,
+        NOAH_VIRT_IRQ_VIRTIO3,
     };
     const MemMapEntry *memmap = noah_virt_memmap;
     MemoryRegion *sys_mem = get_system_memory();
