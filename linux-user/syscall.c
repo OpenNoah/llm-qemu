@@ -3245,38 +3245,28 @@ static abi_long do_socket(int domain, int type, int protocol)
 }
 
 /* Trace AF_UNIX socket file accesses: print the sun_path a guest
- * process binds or connects to.  Qt/Embedded (Qt2) client/server
- * communication goes through pathname AF_UNIX sockets
- * (/tmp/qtembedded-<id>/QtEmbedded-<id> and /tmp/.qt_soundserver-<id>),
- * whose sun_path the path() redirection layer does not rewrite yet —
- * printing them makes those accesses visible while that is worked on.
- *
- * Enabled by default; set QEMU_UNIX_SOCKET_TRACE=0 to silence.
+ * process binds or connects to (and the host path it was redirected
+ * to, if any).  Disabled by default; QEMU_UNIX_SOCKET_TRACE=1 enables.
  */
 static void trace_unix_socket_access(const char *op, int sockfd,
-                                     struct sockaddr *addr)
+                                     const char *guest, const char *host)
 {
     static int enabled = -1;
-    struct sockaddr_un *un;
 
-    if (addr->sa_family != AF_UNIX) {
-        return;
-    }
     if (enabled < 0) {
         const char *env = getenv("QEMU_UNIX_SOCKET_TRACE");
-        enabled = !(env && env[0] == '0' && env[1] == '\0');
+        enabled = env && env[0] == '1';
     }
     if (!enabled) {
         return;
     }
-
-    un = (struct sockaddr_un *)addr;
-    if (un->sun_path[0] == '\0') {
-        /* Linux abstract namespace socket: no filesystem pathname */
+    if (!guest) {
         fprintf(stderr, "qemu: AF_UNIX %s(fd %d): <abstract>\n", op, sockfd);
+    } else if (host && strcmp(guest, host) != 0) {
+        fprintf(stderr, "qemu: AF_UNIX %s(fd %d): '%s' -> '%s'\n", op, sockfd,
+                guest, host);
     } else {
-        fprintf(stderr, "qemu: AF_UNIX %s(fd %d): '%s'\n", op, sockfd,
-                un->sun_path);
+        fprintf(stderr, "qemu: AF_UNIX %s(fd %d): '%s'\n", op, sockfd, guest);
     }
 }
 
@@ -3314,6 +3304,47 @@ static struct sockaddr_un *qte_sockaddr_for(const char *resolved,
     return un;
 }
 
+/* Redirect the sun_path of a pathname AF_UNIX address like any other
+ * pathname (-L prefix, path maps): a socket file is a filesystem
+ * object, and the guest's stat()/unlink() of it are redirected too.
+ * bind() creates the file (creation-style resolution), connect() needs
+ * it to exist.  @addr must have room for a full sockaddr_un; *@addrlen
+ * is updated.  Returns 0 or a target errno. */
+static abi_long unix_sockaddr_redirect(const char *op, int sockfd,
+                                       void *addr, socklen_t *addrlen,
+                                       bool create)
+{
+    struct sockaddr_un *un = addr;
+    size_t off = offsetof(struct sockaddr_un, sun_path);
+    char guest[sizeof(un->sun_path) + 1];
+    const char *host;
+    size_t glen, hlen;
+
+    if (un->sun_family != AF_UNIX) {
+        return 0;
+    }
+    if (*addrlen <= off || un->sun_path[0] == '\0') {
+        trace_unix_socket_access(op, sockfd, NULL, NULL);
+        return 0; /* unnamed or abstract */
+    }
+    glen = strnlen(un->sun_path, MIN(*addrlen - off, sizeof(un->sun_path)));
+    memcpy(guest, un->sun_path, glen);
+    guest[glen] = '\0';
+
+    host = create ? path_create(guest) : path(guest);
+    trace_unix_socket_access(op, sockfd, guest, host);
+    if (host == NULL || strcmp(host, guest) == 0) {
+        return 0;
+    }
+    hlen = strlen(host);
+    if (hlen >= sizeof(un->sun_path)) {
+        return -TARGET_ENAMETOOLONG;
+    }
+    memcpy(un->sun_path, host, hlen + 1);
+    *addrlen = off + hlen + 1;
+    return 0;
+}
+
 /* do_bind() Must return target values and target errnos. */
 static abi_long do_bind(int sockfd, abi_ulong target_addr,
                         socklen_t addrlen)
@@ -3325,13 +3356,16 @@ static abi_long do_bind(int sockfd, abi_ulong target_addr,
         return -TARGET_EINVAL;
     }
 
-    addr = alloca(addrlen+1);
+    addr = alloca(MAX(addrlen + 1, sizeof(struct sockaddr_un)));
 
     ret = target_to_host_sockaddr(sockfd, addr, target_addr, addrlen);
     if (ret)
         return ret;
 
-    trace_unix_socket_access("bind", sockfd, addr);
+    ret = unix_sockaddr_redirect("bind", sockfd, addr, &addrlen, true);
+    if (ret) {
+        return ret;
+    }
 
     if (((struct sockaddr *)addr)->sa_family == AF_UNIX) {
         struct sockaddr_un *un = (struct sockaddr_un *)addr;
@@ -3380,13 +3414,16 @@ static abi_long do_connect(int sockfd, abi_ulong target_addr,
         return -TARGET_EINVAL;
     }
 
-    addr = alloca(addrlen+1);
+    addr = alloca(MAX(addrlen + 1, sizeof(struct sockaddr_un)));
 
     ret = target_to_host_sockaddr(sockfd, addr, target_addr, addrlen);
     if (ret)
         return ret;
 
-    trace_unix_socket_access("connect", sockfd, addr);
+    ret = unix_sockaddr_redirect("connect", sockfd, addr, &addrlen, false);
+    if (ret) {
+        return ret;
+    }
 
     if (((struct sockaddr *)addr)->sa_family == AF_UNIX) {
         struct sockaddr_un *un = (struct sockaddr_un *)addr;
