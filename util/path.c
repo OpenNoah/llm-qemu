@@ -17,6 +17,138 @@ static GHashTable *hash_create;
 static GHashTable *hash_readlink;
 static QemuMutex lock;
 
+
+/* Guest -> host path map (-path-map GUEST=HOST / QEMU_PATH_MAP).
+ *
+ * A mapped guest prefix is redirected to a host directory (or file)
+ * unconditionally, ahead of the -L prefix logic, like a bind mount in
+ * the guest namespace.  It lets a host-side service own part of the
+ * guest's filesystem view: a native Qt/Embedded QWS server keeps its
+ * socket in a runtime directory mapped at /tmp/qtembedded-0, so the
+ * guest's connect() reaches it and the guest's ftok() of the socket
+ * path (a stat()) sees the very same inode the server derived its
+ * SysV IPC keys from.  Works with or without -L.
+ */
+struct path_map_entry {
+    char *guest;   /* normalised, no trailing slash */
+    size_t glen;
+    char *host;
+};
+
+static struct path_map_entry *path_maps;
+static size_t path_nmaps;
+static GHashTable *hash_map;   /* guest name -> mapped host name */
+static GMutex map_lock;
+
+static char *path_map_norm(const char *s, size_t len)
+{
+    while (len > 1 && s[len - 1] == '/') {
+        len--;
+    }
+    return g_strndup(s, len);
+}
+
+bool path_add_map(const char *spec)
+{
+    const char *eq = spec ? strchr(spec, '=') : NULL;
+
+    if (!eq || spec[0] != '/' || eq[1] != '/') {
+        return false;
+    }
+    g_mutex_lock(&map_lock);
+    path_maps = g_renew(struct path_map_entry, path_maps, path_nmaps + 1);
+    path_maps[path_nmaps].guest = path_map_norm(spec, eq - spec);
+    path_maps[path_nmaps].glen = strlen(path_maps[path_nmaps].guest);
+    path_maps[path_nmaps].host = path_map_norm(eq + 1, strlen(eq + 1));
+    path_nmaps++;
+    if (!hash_map) {
+        hash_map = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                         g_free, g_free);
+    }
+    g_mutex_unlock(&map_lock);
+    return true;
+}
+
+void path_add_maps(const char *list)
+{
+    char **v;
+
+    if (!list || !list[0]) {
+        return;
+    }
+    v = g_strsplit(list, ":", -1);
+    for (char **p = v; *p; p++) {
+        if ((*p)[0] && !path_add_map(*p)) {
+            fprintf(stderr, "qemu: ignoring malformed path map '%s' "
+                    "(expected /GUEST=/HOST)\n", *p);
+        }
+    }
+    g_strfreev(v);
+}
+
+/* Map an absolute guest pathname; NULL when no map covers it.  The
+ * returned string lives for the life of the process.  The longest
+ * matching guest prefix wins. */
+static const char *path_map_lookup(const char *name)
+{
+    const struct path_map_entry *best = NULL;
+    const char *ret;
+
+    if (!path_nmaps || !name || name[0] != '/') {
+        return NULL;
+    }
+    g_mutex_lock(&map_lock);
+    ret = g_hash_table_lookup(hash_map, name);
+    if (ret) {
+        g_mutex_unlock(&map_lock);
+        return ret;
+    }
+    for (size_t i = 0; i < path_nmaps; i++) {
+        const struct path_map_entry *m = &path_maps[i];
+
+        if (strncmp(name, m->guest, m->glen) == 0 &&
+            (name[m->glen] == '\0' || name[m->glen] == '/') &&
+            (!best || m->glen > best->glen)) {
+            best = m;
+        }
+    }
+    if (best) {
+        char *mapped = g_strconcat(best->host, name + best->glen, NULL);
+
+        g_hash_table_insert(hash_map, g_strdup(name), mapped);
+        ret = mapped;
+    }
+    g_mutex_unlock(&map_lock);
+    return ret;
+}
+
+/* Reverse map for getcwd(): host pathname under a mapped host prefix
+ * back to the guest name (newly allocated), or NULL. */
+static char *path_map_reverse(const char *host)
+{
+    const struct path_map_entry *best = NULL;
+    size_t blen = 0;
+    char *ret = NULL;
+
+    g_mutex_lock(&map_lock);
+    for (size_t i = 0; i < path_nmaps; i++) {
+        const struct path_map_entry *m = &path_maps[i];
+        size_t hlen = strlen(m->host);
+
+        if (strncmp(host, m->host, hlen) == 0 &&
+            (host[hlen] == '\0' || host[hlen] == '/') &&
+            (!best || hlen > blen)) {
+            best = m;
+            blen = hlen;
+        }
+    }
+    if (best) {
+        ret = g_strconcat(best->guest, host + blen, NULL);
+    }
+    g_mutex_unlock(&map_lock);
+    return ret;
+}
+
 /* Budget for symlink re-roots during one resolution; trips on loops. */
 #define PATH_SYMLINK_DEPTH 8
 
@@ -57,7 +189,11 @@ void init_paths(const char *prefix)
 char *path_unprefix(const char *pathname)
 {
     size_t baselen;
+    char *mapped = pathname ? path_map_reverse(pathname) : NULL;
 
+    if (mapped) {
+        return mapped;
+    }
     if (!base || !pathname) {
         return NULL;
     }
@@ -219,6 +355,12 @@ static bool path_ancestor_exists(char *anc, const char *stop)
  */
 const char *path_create(const char *name)
 {
+    const char *mapped = path_map_lookup(name);
+
+    if (mapped) {
+        return mapped;
+    }
+
     gpointer key, value;
     const char *ret;
 
@@ -305,6 +447,12 @@ const char *path_create(const char *name)
  * readlink() sees the symlink itself rather than its target. */
 const char *path_readlink(const char *name)
 {
+    const char *mapped = path_map_lookup(name);
+
+    if (mapped) {
+        return mapped;
+    }
+
     gpointer key, value;
     const char *ret;
 
@@ -385,6 +533,12 @@ const char *path_base(void)
 
 char *path_prefix_unresolved(const char *name)
 {
+    const char *mapped = path_map_lookup(name);
+
+    if (mapped) {
+        return g_strdup(mapped);
+    }
+
     char *full;
     struct stat st;
 
@@ -402,6 +556,12 @@ char *path_prefix_unresolved(const char *name)
 /* Look for path in emulation dir, otherwise return name. */
 const char *path(const char *name)
 {
+    const char *mapped = path_map_lookup(name);
+
+    if (mapped) {
+        return mapped;
+    }
+
     gpointer key, value;
     const char *ret;
 

@@ -345,6 +345,11 @@ static void handle_arg_ld_prefix(const char *arg)
     interp_prefix = strdup(arg);
 }
 
+static void handle_arg_path_map(const char *arg)
+{
+    path_add_maps(arg);
+}
+
 static void handle_arg_seed(const char *arg)
 {
     seed_optarg = arg;
@@ -502,6 +507,8 @@ static const struct qemu_argument arg_table[] = {
      handle_arg_qte_compat, "file",
      "read the QTE compatibility mode list ('app:mode' entries) from "
      "'file' (overrides the built-in default; see qte-server.c)"},
+    {"path-map",   "QEMU_PATH_MAP",    true,  handle_arg_path_map,
+     "g=h[:g=h]",  "map guest path prefix 'g' to host path 'h' (like a bind mount)"},
     {"s",          "QEMU_STACK_SIZE",  true,  handle_arg_stack_size,
      "size",       "set the stack size to 'size' bytes"},
     {"cpu",        "QEMU_CPU",         true,  handle_arg_cpu,

@@ -32,4 +32,12 @@ const char *path_base(void);
  */
 char *path_prefix_unresolved(const char *name);
 
+/* Add a guest -> host path map "GUEST=HOST" (both absolute).  Mapped
+ * guest prefixes redirect unconditionally, ahead of the -L prefix
+ * logic (like a bind mount in the guest namespace); the longest
+ * matching guest prefix wins.  Returns false on a malformed spec. */
+bool path_add_map(const char *spec);
+/* Add a colon-separated list of "GUEST=HOST" maps. */
+void path_add_maps(const char *list);
+
 #endif
