@@ -438,6 +438,15 @@ const char *path_create(const char *name)
         }
     }
 
+    /* A creation redirected into the prefix makes the file exist there:
+     * path() may have cached a negative lookup of the same name (e.g.
+     * access() before fopen(..., "a")), after which plain opens of the
+     * new file would keep going to the host path.  Point it here. */
+    if (ret != name &&
+        (!g_hash_table_lookup_extended(hash, name, &key, &value) || !value)) {
+        g_hash_table_insert(hash, g_strdup(name), g_strdup(ret));
+    }
+
     qemu_mutex_unlock(&lock);
     return ret;
 }
