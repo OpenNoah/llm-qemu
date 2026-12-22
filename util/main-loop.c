@@ -40,7 +40,7 @@
 #include <sys/wait.h>
 #endif
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
 
 /* If we have signalfd, we mask out the signals we want to handle and then
  * use signalfd to listen for them.  We rely on whatever the current signal
@@ -124,7 +124,7 @@ static int qemu_signal_init(Error **errp)
     return 0;
 }
 
-#else /* _WIN32 */
+#else /* _WIN32 || __SWITCH__: no signals to handle */
 
 static int qemu_signal_init(Error **errp)
 {

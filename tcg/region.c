@@ -33,6 +33,9 @@
 #include "tcg/tcg.h"
 #include "exec/translation-block.h"
 #include "tcg-internal.h"
+#ifdef __SWITCH__
+#include "system/os-switch.h"
+#endif
 #include "host/cpuinfo.h"
 
 
@@ -691,6 +694,25 @@ static int alloc_code_gen_buffer_splitwx(size_t size, Error **errp)
     return -1;
 }
 
+#ifdef __SWITCH__
+static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
+{
+    void *buf_rw, *buf_rx;
+
+    /*
+     * Horizon code memory is always split: the kernel maps the same pages
+     * once writable and once executable. Both mappings stay valid, so
+     * there is nothing to toggle between generating and running code.
+     */
+    if (!nx_jit_alloc(size, &buf_rw, &buf_rx, errp)) {
+        return -1;
+    }
+    region.start_aligned = buf_rw;
+    region.total_size = size;
+    tcg_splitwx_diff = buf_rx - buf_rw;
+    return PROT_READ | PROT_WRITE;
+}
+#else
 static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
 {
     ERRP_GUARD();
@@ -728,6 +750,7 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
 
     return alloc_code_gen_buffer_anon(size, prot, flags, errp);
 }
+#endif /* __SWITCH__ */
 #endif /* USE_STATIC_CODE_GEN_BUFFER, WIN32, POSIX */
 
 /*

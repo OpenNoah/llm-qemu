@@ -132,6 +132,14 @@ QEMU_EXTERN_C int daemon(int, int);
 #include <setjmp.h>
 #include <signal.h>
 
+#ifdef __SWITCH__
+/*
+ * Nintendo Switch homebrew (libnx): POSIX pieces that newlib and libnx
+ * lack. Must follow <setjmp.h>, for its sigsetjmp() mapping.
+ */
+#include <nx-compat.h>
+#endif
+
 /*
  * Avoid conflict with linux/arch/powerpc/include/uapi/asm/elf.h, included
  * from <asm/sigcontext.h>, but we might as well do this unconditionally.

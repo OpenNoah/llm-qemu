@@ -192,7 +192,7 @@ static int qemu_parse_fdset(const char *param)
 static void qemu_probe_lock_ops(void)
 {
     if (fcntl_op_setlk == -1) {
-#ifdef F_OFD_SETLK
+#if defined(F_OFD_SETLK) && !defined(__SWITCH__)
         int fd;
         int ret;
         struct flock fl = {
@@ -230,7 +230,7 @@ static void qemu_probe_lock_ops(void)
 bool qemu_has_ofd_lock(void)
 {
     qemu_probe_lock_ops();
-#ifdef F_OFD_SETLK
+#if defined(F_OFD_SETLK) && !defined(__SWITCH__)
     return fcntl_op_setlk == F_OFD_SETLK;
 #else
     return false;

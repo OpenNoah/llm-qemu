@@ -107,6 +107,15 @@ int qemu_get_thread_id(void)
     return _lwp_self();
 #elif defined(__OpenBSD__)
     return getthrid();
+#elif defined(__SWITCH__)
+    /* no getpid(); callers take -1 for "not started yet" */
+    static int last;
+    static __thread int id;
+
+    if (!id) {
+        id = qatomic_add_fetch(&last, 1);
+    }
+    return id;
 #else
     return getpid();
 #endif
@@ -211,7 +220,7 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *alignment, bool shared,
     const uint32_t qemu_map_flags = (shared ? QEMU_MAP_SHARED : 0) |
                                     (noreserve ? QEMU_MAP_NORESERVE : 0);
     size_t align = QEMU_VMALLOC_ALIGN;
-#ifndef EMSCRIPTEN
+#if !defined(EMSCRIPTEN) && !defined(__SWITCH__)
     void *ptr = qemu_ram_mmap(-1, size, align, qemu_map_flags, 0);
 
     if (ptr == MAP_FAILED) {
@@ -222,9 +231,16 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *alignment, bool shared,
      * qemu_ram_mmap is not implemented for Emscripten. Use qemu_memalign
      * for the anonymous allocation. noreserve is ignored as there is no swap
      * space on Emscripten, and shared is ignored as there is no other
-     * processes on Emscripten.
+     * processes on Emscripten. The same goes for Switch homebrew, where
+     * mmap() is an aligned allocation without MAP_FIXED.
      */
-    void *ptr = qemu_memalign(align, size);
+    void *ptr = qemu_try_memalign(align, size);
+
+    (void)qemu_map_flags;
+    if (!ptr) {
+        return NULL;
+    }
+    memset(ptr, 0, size);
 #endif
 
     if (alignment) {
@@ -238,7 +254,7 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *alignment, bool shared,
 void qemu_anon_ram_free(void *ptr, size_t size)
 {
     trace_qemu_anon_ram_free(ptr, size);
-#ifndef EMSCRIPTEN
+#if !defined(EMSCRIPTEN) && !defined(__SWITCH__)
     qemu_ram_munmap(-1, ptr, size);
 #else
     /*
@@ -279,11 +295,13 @@ int socket_set_fast_reuse(int fd)
 
 void qemu_set_cloexec(int fd)
 {
+#ifndef __SWITCH__    /* there is no exec() either */
     int f;
     f = fcntl(fd, F_GETFD);
     assert(f != -1);
     f = fcntl(fd, F_SETFD, f | FD_CLOEXEC);
     assert(f != -1);
+#endif
 }
 
 int qemu_socketpair(int domain, int type, int protocol, int sv[2])
@@ -793,6 +811,7 @@ void qemu_free_stack(void *stack, size_t sz)
  * function requires being able to call a sigaction() syscall,
  * which is not as easy as overwriting a pointer in memory.
  */
+#ifndef __SWITCH__ /* siginfo_t has none of these fields */
 QEMU_DISABLE_CFI
 void sigaction_invoke(struct sigaction *action,
                       struct qemu_signalfd_siginfo *info)
@@ -824,6 +843,7 @@ void sigaction_invoke(struct sigaction *action,
     }
     action->sa_sigaction(info->ssi_signo, &si, NULL);
 }
+#endif
 
 size_t qemu_get_host_physmem(void)
 {

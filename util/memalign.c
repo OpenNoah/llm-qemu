@@ -28,6 +28,9 @@
 #include "qemu/host-utils.h"
 #include "qemu/memalign.h"
 #include "trace.h"
+#ifdef __SWITCH__
+#include <malloc.h> /* newlib declares memalign() here */
+#endif
 
 void *qemu_try_memalign(size_t alignment, size_t size)
 {

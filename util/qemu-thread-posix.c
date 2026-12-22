@@ -17,6 +17,9 @@
 #include "qemu-thread-common.h"
 #include "qemu/tsan.h"
 #include "qemu/bitmap.h"
+#ifdef __SWITCH__
+#include "system/os-switch.h"
+#endif
 
 #if defined(CONFIG_PTHREAD_SET_NAME_NP) || defined(CONFIG_PTHREAD_GET_NAME_NP)
 #include <pthread_np.h>
@@ -391,6 +394,9 @@ static void *qemu_thread_start(void *args)
     if (qemu_thread_args->name) {
         qemu_thread_set_name(qemu_thread_args->name);
     }
+#ifdef __SWITCH__
+    nx_thread_started(qemu_thread_args->name);
+#endif
     QEMU_TSAN_ANNOTATE_THREAD_NAME(qemu_thread_args->name);
     g_free(qemu_thread_args->name);
     g_free(qemu_thread_args);
@@ -436,6 +442,9 @@ void qemu_thread_create(QemuThread *thread, const char *name,
     if (mode == QEMU_THREAD_DETACHED) {
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     }
+#ifdef __SWITCH__
+    pthread_attr_setstacksize(&attr, 1024 * 1024); /* default: 128 KiB */
+#endif
 
     /* Leave signal handling to the iothread.  */
     sigfillset(&set);
