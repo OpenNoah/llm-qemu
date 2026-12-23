@@ -576,7 +576,6 @@ static void qt_inject_line(char *line)
     int idx = 0; /* the noah-virt machine has a single console */
     int a, b, c;
 
-    fprintf(stderr, "QTINJDBG: line=%s\n", line);
     switch (line[0]) {
     case 'K':
         if (sscanf(line, "K %d %d", &a, &b) == 2) {
