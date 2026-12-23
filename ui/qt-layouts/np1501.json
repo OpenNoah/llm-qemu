@@ -1,5 +1,11 @@
 {
-  "comment": "NP1500/NP1501: top shell (Power pin key, round D-pad, Back/PgUp/PgDown/Enter) around the 320x240 screen, bottom-shell QWERTY block below. QKeyCodes from np1501/keymap.yaml.",
+  "comment": [
+    "NP1500/NP1501: top shell (Power pin key, round D-pad,",
+    "Back/PgUp/PgDown/Enter) around the 320x240 screen, bottom-shell QWERTY",
+    "block below. Keycodes from the vendor kernel's keypad matrix table and",
+    "the wiki's NP1500-Hardware matrix: 目录 F1, 输入法 F2, 发音 F5, PgUp F9,",
+    "PgDown F10."
+  ],
   "name": "NP1501",
   "screen": [320, 240],
   "key-size": [36, 26],
@@ -21,8 +27,8 @@
         { "vbox": [
           { "key": "esc", "label": "Back", "size": [64, 26],
             "comment": "device C: same key as 返回" },
-          { "key": "pgup", "label": "PgUp", "size": [64, 26] },
-          { "key": "pgdn", "label": "PgDown", "size": [64, 26] },
+          { "key": "f9", "label": "PgUp", "size": [64, 26] },
+          { "key": "f10", "label": "PgDown", "size": [64, 26] },
           { "key": "ret", "label": "Enter", "size": [64, 26],
             "comment": "device G: same key as 输入" }
         ], "spacing": 4 },
@@ -66,12 +72,12 @@
 
         { "row": 3, "col": 1, "key": "shift", "label": "SHIFT",
           "toggle": true, "layer": true },
-        { "row": 3, "col": 2, "key": "menu", "label": "目录" },
-        { "row": 3, "col": 3, "key": "f3", "label": "输入法" },
+        { "row": 3, "col": 2, "key": "f1", "label": "目录" },
+        { "row": 3, "col": 3, "key": "f2", "label": "输入法" },
         { "row": 3, "col": 4, "colspan": 2, "key": "spc", "label": "空格" },
         { "row": 3, "col": 6, "key": "caps_lock", "label": "Caps" },
         { "row": 3, "col": 7, "key": "backspace", "label": "删除" },
-        { "row": 3, "col": 8, "key": "f2", "label": "发音" }
+        { "row": 3, "col": 8, "key": "f5", "label": "发音" }
       ], "margin": 8 },
       "stretch"
     ] }

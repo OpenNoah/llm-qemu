@@ -3,13 +3,12 @@
     "NP2150: 480x272 screen above a slide-out keyboard (wiki NP2150-Gallery).",
     "Keycodes from the vendor kernel's I2C ScanKBD 8x8 matrix table and the",
     "vendor libqte keyM table (Linux keycode -> Qt key): 目录 KEY_F1 (Qt Menu),",
-    "帮助 KEY_VOLUMEUP (Qt Help), 发音 KEY_F2, 输入法 KEY_F5, ▲/▼ PgUp/PgDn,",
+    "帮助 KEY_VOLUMEUP (Qt Help), 输入法 KEY_F2, 发音 KEY_F5, ▲/▼ PgUp/PgDn,",
     "the ,\" key KEY_APOSTROPHE. The bottom-edge volume rocker (KEY_SCALE /",
     "KEY_KPCOMMA, Qt F31/F32) has no keycap: neither code survives noah-virt's",
     "usb-kbd keypad (KEY_SCALE has no QKeyCode, kp_comma arrives as",
-    "KEY_RIGHTMETA). Which printed key 发音/输入法 is (F2/F5) is inferred from",
-    "the NP1501 convention; the I2C scan chip is not modelled in the full-sim",
-    "machine yet."
+    "KEY_RIGHTMETA). The I2C scan chip is not modelled in the full-sim machine",
+    "yet."
   ],
   "name": "NP2150",
   "screen": [480, 272],
@@ -25,7 +24,7 @@
         { "dpad": { "up": "up", "right": "right", "down": "down", "left": "left" },
           "size": 56 },
         "stretch",
-        { "key": "f2", "label": "发音", "size": [40, 26] }
+        { "key": "f5", "label": "发音", "size": [40, 26] }
       ], "spacing": 4 },
       { "spacer": [8, 1] },
       { "vbox": [
@@ -78,7 +77,7 @@
         { "hbox": [
           { "key": "esc", "label": "返回", "size": [56, 26] },
           { "key": "volumeup", "label": "帮助", "size": [44, 26] },
-          { "key": "f5", "label": "输入法", "size": [48, 26] },
+          { "key": "f2", "label": "输入法", "size": [48, 26] },
           { "key": "spc", "label": "空格", "size": [92, 26] },
           { "key": "caps_lock", "label": "Caps", "size": [44, 26] },
           { "key": "backspace", "label": "删除", "size": [44, 26] },
