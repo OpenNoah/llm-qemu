@@ -442,10 +442,75 @@ static void qt_main_loop_poll(Notifier *n, void *opaque)
     }
 }
 
+#ifdef _WIN32
+/*
+ * On Linux, Qt dispatches through GLib, so its event sources wake the
+ * QEMU main loop by themselves. On Windows Qt uses its own dispatcher
+ * on the thread's message queue, which the main loop does not wait on:
+ * window input and repaints would sit there until some unrelated timer
+ * or fd ended the poll. This source adds the message queue to the
+ * poll; the messages themselves are handled by qt_bridge_pump(), which
+ * runs from the poll notifier right after.
+ */
+static GPollFD qt_msg_pollfd = {
+    .fd = G_WIN32_MSG_HANDLE,
+    .events = G_IO_IN,
+};
+static GSource *qt_msg_source;
+
+static gboolean qt_msg_prepare(GSource *source, gint *timeout)
+{
+    *timeout = -1;
+    return GetQueueStatus(QS_ALLINPUT) != 0;
+}
+
+static gboolean qt_msg_check(GSource *source)
+{
+    return (qt_msg_pollfd.revents & G_IO_IN) != 0;
+}
+
+static gboolean qt_msg_dispatch(GSource *source, GSourceFunc cb, gpointer op)
+{
+    return G_SOURCE_CONTINUE;
+}
+
+static GSourceFuncs qt_msg_funcs = {
+    .prepare  = qt_msg_prepare,
+    .check    = qt_msg_check,
+    .dispatch = qt_msg_dispatch,
+};
+
+static void qt_msg_source_add(void)
+{
+    qt_msg_source = g_source_new(&qt_msg_funcs, sizeof(GSource));
+    g_source_set_name(qt_msg_source, "qt-win32-messages");
+    g_source_add_poll(qt_msg_source, &qt_msg_pollfd);
+    g_source_attach(qt_msg_source, NULL);
+}
+
+static void qt_msg_source_remove(void)
+{
+    if (qt_msg_source) {
+        g_source_destroy(qt_msg_source);
+        g_source_unref(qt_msg_source);
+        qt_msg_source = NULL;
+    }
+}
+#else
+static void qt_msg_source_add(void)
+{
+}
+
+static void qt_msg_source_remove(void)
+{
+}
+#endif
+
 static void qt_display_cleanup(void)
 {
     int i;
 
+    qt_msg_source_remove();
     main_loop_poll_remove_notifier(&qt_pump_notifier);
     qt_bridge_gui_stop();
 
@@ -648,6 +713,7 @@ static void qt_display_init(DisplayState *ds, DisplayOptions *o)
     /* pump Qt events from the main loop (display + input, main thread) */
     qt_pump_notifier.notify = qt_main_loop_poll;
     main_loop_poll_add_notifier(&qt_pump_notifier);
+    qt_msg_source_add();
 
     {
         const char *inject = getenv("QEMU_QT_INJECT");
