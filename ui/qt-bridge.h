@@ -142,6 +142,13 @@ void qt_bridge_key(int idx, int qcode, bool down, bool ctrl);
 void qt_bridge_keypad_key(int idx, int qcode, bool down);
 
 /*
+ * Host keyboard by physical key: @scancode is an AT set 1 scancode,
+ * with 0xe000 or'ed in for the extended (E0-prefixed) keys. Returns
+ * false if the key is unknown; use qt_bridge_key() then.
+ */
+bool qt_bridge_key_atset1(int idx, unsigned scancode, bool down);
+
+/*
  * Pointer press/release. @button is an InputButton value
  * (qapi/ui.json), or -1. If @have_pos is true, @gx/@gy are
  * guest-screen coordinates.

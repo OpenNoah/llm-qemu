@@ -290,6 +290,22 @@ void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
     (void)ctrl;
 }
 
+bool qt_bridge_key_atset1(int idx, unsigned scancode, bool down)
+{
+    struct qt_console *scon = &qt_consoles[idx];
+    unsigned lnx;
+
+    if (scancode >= qemu_input_map_atset1_to_linux_len) {
+        return false;
+    }
+    lnx = qemu_input_map_atset1_to_linux[scancode];
+    if (!lnx) {
+        return false;
+    }
+    qkbd_state_key_event(scon->kbd, lnx, down);
+    return true;
+}
+
 void qt_bridge_keypad_key(int idx, int qcode, bool down)
 {
     (void)idx;

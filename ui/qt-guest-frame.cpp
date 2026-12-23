@@ -356,8 +356,43 @@ static int qt_key_to_qcode(const QKeyEvent *ev)
     }
 }
 
+/*
+ * On Windows, Qt reports the AT set 1 scancode; extended keys have
+ * 0xe000 set (bit 8 in older Qt versions).
+ * Prefer that over QKeyEvent::key(), which depends on the host layout
+ * and the modifiers (Shift+1 is Key_Exclam, which has no QKeyCode).
+ */
+static bool qt_send_native_key(int idx, const QKeyEvent *ev, bool down)
+{
+#ifdef Q_OS_WIN
+    quint32 sc = ev->nativeScanCode();
+
+    /*
+     * Windows swaps the extended bit of these two compared to the
+     * scancode set, so leave them to the QKeyCode table.
+     */
+    if (ev->key() == Qt::Key_Pause || ev->key() == Qt::Key_NumLock) {
+        return false;
+    }
+    /* 0: synthesized input that carries no scancode */
+    if ((sc & 0xff) == 0) {
+        return false;
+    }
+    return qt_bridge_key_atset1(idx, (sc & 0xff) |
+                                ((sc & 0xff00) ? 0xe000 : 0), down);
+#else
+    Q_UNUSED(idx)
+    Q_UNUSED(ev)
+    Q_UNUSED(down)
+    return false;
+#endif
+}
+
 void QtGuestFrame::keyPressEvent(QKeyEvent *ev)
 {
+    if (qt_send_native_key(idx, ev, true)) {
+        return;
+    }
     int qcode = qt_key_to_qcode(ev);
     if (qcode < 0) {
         return;
@@ -368,6 +403,9 @@ void QtGuestFrame::keyPressEvent(QKeyEvent *ev)
 
 void QtGuestFrame::keyReleaseEvent(QKeyEvent *ev)
 {
+    if (qt_send_native_key(idx, ev, false)) {
+        return;
+    }
     int qcode = qt_key_to_qcode(ev);
     if (qcode < 0) {
         return;
