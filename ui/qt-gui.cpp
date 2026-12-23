@@ -85,6 +85,10 @@
 #include <QWindow>
 #include <QWidget>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Cross-thread events                                                 */
 
@@ -189,6 +193,30 @@ static QtGuiController *qt_controller = nullptr;
 static void qt_flush_wayland_commit()
 {
     QCoreApplication::processEvents();
+}
+
+/*
+ * Qt creates a fixed-size window without a maximize button on Windows and
+ * does not add it when the size limits are lifted later: keep the button
+ * in step with them. Other platforms follow the size hints by themselves.
+ */
+static void qt_set_maximizable(QWidget *w, bool on)
+{
+#ifdef _WIN32
+    HWND hwnd = (HWND)w->winId();
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+
+    if (!on && w->isMaximized()) {
+        /* a scale factor sets the size, which a maximized window ignores */
+        w->showNormal();
+        style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    }
+    style = on ? style | WS_MAXIMIZEBOX : style & ~(LONG_PTR)WS_MAXIMIZEBOX;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                 SWP_FRAMECHANGED);
+#endif
 }
 
 class QtDisplayWindow : public QWidget
@@ -416,6 +444,7 @@ QtDisplayWindow::QtDisplayWindow(int idx, int scale, QSize guest_size)
                              qt_flush_wayland_commit();
                              guest->set_free_size(
                                                   nominal_guest_area(1));
+                             qt_set_maximizable(this, true);
                          }
                      });
     /*
@@ -585,6 +614,7 @@ void QtDisplayWindow::apply_scale()
      * pending Wayland state is last-write-wins at commit time and
      * the undo overwrites the probe's trace.
      */
+    qt_set_maximizable(this, false);
     QSizePolicy old_policy = guest->sizePolicy();
     QSize old_hint = guest->layout_size();
     QSize cur = size();
