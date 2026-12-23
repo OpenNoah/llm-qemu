@@ -26,6 +26,12 @@
 #ifdef _WIN32
 #include <wincrypt.h>
 static HCRYPTPROV hCryptProv;
+#elif defined(__SWITCH__)
+/*
+ * libnx: ChaCha20 stream seeded by the kernel. Declared here because
+ * <switch.h> and the QEMU headers define conflicting type names.
+ */
+void randomGet(void *buf, size_t len);
 #else
 # ifdef CONFIG_GETRANDOM
 #  include <sys/random.h>
@@ -43,7 +49,7 @@ int qcrypto_random_init(Error **errp)
                          "Unable to create cryptographic provider");
         return -1;
     }
-#else
+#elif !defined(__SWITCH__)
 # ifdef CONFIG_GETRANDOM
     if (getrandom(NULL, 0, 0) == 0) {
         /* Use getrandom() */
@@ -74,6 +80,8 @@ int qcrypto_random_bytes(void *buf,
                          "Unable to read random bytes");
         return -1;
     }
+#elif defined(__SWITCH__)
+    randomGet(buf, buflen);
 #else
 # ifdef CONFIG_GETRANDOM
     if (likely(fd < 0)) {
