@@ -29,6 +29,7 @@
 #include "qemu/osdep.h"
 #include "qemu/audio.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "audio_int.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -59,7 +60,13 @@ typedef struct {
     HWVoiceOut hw;
     LPDIRECTSOUNDBUFFER dsound_buffer;
     bool first_time;
+    DWORD last_ppos;        /* play cursor at the last update */
+    int64_t last_update_ns;
+    size_t filled;          /* bytes queued from last_ppos to pos_emul */
 } DSoundVoiceOut;
+
+/* how far ahead of the write cursor to restart after an underrun */
+#define DSOUND_RESTART_MS 20
 
 typedef struct {
     HWVoiceIn hw;
@@ -295,7 +302,7 @@ static int dsound_get_status_in (LPDIRECTSOUNDCAPTUREBUFFER dscb,
 }
 
 static void dsound_clear_sample (HWVoiceOut *hw, LPDIRECTSOUNDBUFFER dsb,
-                                 AudioDsound *s)
+                                 DWORD pos, DWORD len, AudioDsound *s)
 {
     int err;
     LPVOID p1, p2;
@@ -304,11 +311,11 @@ static void dsound_clear_sample (HWVoiceOut *hw, LPDIRECTSOUNDBUFFER dsb,
     err = dsound_lock_out (
         dsb,
         &hw->info,
-        0,
-        hw->size_emul,
+        pos,
+        len,
         &p1, &p2,
         &blen1, &blen2,
-        1,
+        0,
         s
         );
     if (err) {
@@ -354,7 +361,8 @@ static void dsound_enable_out(HWVoiceOut *hw, bool enable)
             return;
         }
 
-        dsound_clear_sample(hw, dsb, s);
+        dsound_clear_sample(hw, dsb, 0, hw->size_emul, s);
+        ds->first_time = true;
 
         hr = IDirectSoundBuffer_Play(dsb, 0, 0, DSBPLAY_LOOPING);
         if (FAILED(hr)) {
@@ -378,26 +386,65 @@ static void dsound_enable_out(HWVoiceOut *hw, bool enable)
     }
 }
 
+/*
+ * The DirectSound buffer loops for as long as the voice is enabled, whether
+ * or not the guest supplies data. A guest may keep its stream running and
+ * just stop writing (the audio core does not call the backend then, other
+ * than for the free space), so what has been played must be erased or it
+ * is heard again on every turn of the loop.
+ *
+ * Called on every audio timer tick through buffer_get_free.
+ */
 static size_t dsound_buffer_get_free(HWVoiceOut *hw)
 {
     DSoundVoiceOut *ds = (DSoundVoiceOut *) hw;
+    AudioDsound *s = AUDIO_DSOUND(hw->s);
     LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    size_t played, margin;
     HRESULT hr;
     DWORD ppos, wpos;
 
-    hr = IDirectSoundBuffer_GetCurrentPosition(
-        dsb, &ppos, ds->first_time ? &wpos : NULL);
+    hr = IDirectSoundBuffer_GetCurrentPosition(dsb, &ppos, &wpos);
     if (FAILED(hr)) {
         dsound_logerr(hr, "Could not get playback buffer position");
         return 0;
     }
 
     if (ds->first_time) {
-        hw->pos_emul = wpos;
+        /* the buffer was cleared when the voice was enabled */
         ds->first_time = false;
+        ds->filled = 0;
+    } else if (muldiv64(now - ds->last_update_ns, hw->info.bytes_per_second,
+                        NANOSECONDS_PER_SECOND) >= hw->size_emul) {
+        /* the main loop stalled for a whole turn: everything is stale */
+        dsound_clear_sample(hw, dsb, 0, hw->size_emul, s);
+        ds->filled = 0;
+    } else {
+        played = audio_ring_dist(ppos, ds->last_ppos, hw->size_emul);
+        if (played) {
+            dsound_clear_sample(hw, dsb, ds->last_ppos, played, s);
+        }
+        ds->filled -= MIN(ds->filled, played);
+    }
+    ds->last_ppos = ppos;
+    ds->last_update_ns = now;
+
+    /*
+     * DirectSound has already taken the data up to the write cursor. If
+     * the queued data ends before it, continue a little ahead of it; the
+     * gap is silent, as everything outside the queued data is.
+     */
+    margin = audio_ring_dist(wpos, ppos, hw->size_emul);
+    if (ds->filled < margin || !ds->filled) {
+        margin += muldiv64(hw->info.bytes_per_second, DSOUND_RESTART_MS, 1000);
+        margin = MIN(margin, hw->size_emul / 2);
+        margin -= margin % hw->info.bytes_per_frame;
+        ds->filled = margin;
+        hw->pos_emul = (ppos + margin) % hw->size_emul;
     }
 
-    return audio_ring_dist(ppos, hw->pos_emul, hw->size_emul);
+    return hw->size_emul - ds->filled;
 }
 
 static void *dsound_get_buffer_out(HWVoiceOut *hw, size_t *size)
@@ -410,7 +457,11 @@ static void *dsound_get_buffer_out(HWVoiceOut *hw, size_t *size)
     void *ret;
 
     req_size = MIN(*size, hw->size_emul - hw->pos_emul);
-    assert(req_size > 0);
+    req_size = MIN(req_size, hw->size_emul - ds->filled);
+    if (req_size == 0) {
+        *size = 0;
+        return NULL;
+    }
 
     err = dsound_lock_out(dsb, &hw->info, hw->pos_emul, req_size, &ret, NULL,
                           &act_size, NULL, false, AUDIO_DSOUND(hw->s));
@@ -435,6 +486,7 @@ static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
         return 0;
     }
     hw->pos_emul = (hw->pos_emul + len) % hw->size_emul;
+    ds->filled += len;
 
     return len;
 }
