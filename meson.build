@@ -4154,8 +4154,11 @@ libuser = static_library('user',
                          dependencies: user_ss.all_dependencies(),
                          build_by_default: false)
 
+# No implicit -I for the source root: on a case-insensitive file system the
+# C++ library's <version> would find the VERSION file there.
 libsystem = static_library('system',
                            system_ss.all_sources() + genh,
+                           implicit_include_directories: false,
                            c_args: ['-DCONFIG_SOFTMMU',
                                     '-DCOMPILING_SYSTEM_VS_USER'],
                            dependencies: system_ss.all_dependencies(),
