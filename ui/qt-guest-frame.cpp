@@ -430,8 +430,12 @@ void QtGuestFrame::mousePressEvent(QMouseEvent *ev)
         return;
     }
     last_pos = p;
-    qt_bridge_button(idx, btn, true, gx, gy,
-                     to_guest_point(p, &gx, &gy));
+    /*
+     * Not inside the call: the evaluation order of arguments is unspecified,
+     * so gx/gy could be passed before they are set (Clang does that).
+     */
+    bool have = to_guest_point(p, &gx, &gy);
+    qt_bridge_button(idx, btn, true, gx, gy, have);
 }
 
 void QtGuestFrame::mouseReleaseEvent(QMouseEvent *ev)
@@ -444,8 +448,8 @@ void QtGuestFrame::mouseReleaseEvent(QMouseEvent *ev)
         return;
     }
     last_pos = p;
-    qt_bridge_button(idx, btn, false, gx, gy,
-                     to_guest_point(p, &gx, &gy));
+    bool have = to_guest_point(p, &gx, &gy);
+    qt_bridge_button(idx, btn, false, gx, gy, have);
 }
 
 void QtGuestFrame::mouseMoveEvent(QMouseEvent *ev)
