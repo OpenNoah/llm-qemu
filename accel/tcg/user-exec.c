@@ -930,13 +930,24 @@ void *page_get_target_data(vaddr address, size_t size)
 static void *cpu_mmu_lookup(CPUState *cpu, vaddr addr,
                             MemOp mop, uintptr_t ra, MMUAccessType type)
 {
-    int a_bits = memop_alignment_bits(mop);
     void *ret;
 
-    /* Enforce guest required alignment.  */
-    if (unlikely(addr & ((1 << a_bits) - 1))) {
-        cpu_loop_exit_sigbus(cpu, addr, type, ra);
+    /* Enforce guest required alignment.  On hosts whose load/store
+     * units handle misaligned accesses natively (x86), let the access
+     * through: the device kernel emulates misaligned guest accesses
+     * (MIPS userland fixups), so guest code that works on the device
+     * must not fault here - Qt/Embedded's QSpinBox path trips over an
+     * unaligned store and dies with SIGBUS under user-mode emulation
+     * while running fine on the device. */
+#if !defined(__x86_64__) && !defined(__i386__)
+    {
+        int a_bits = memop_alignment_bits(mop);
+
+        if (unlikely(addr & ((1 << a_bits) - 1))) {
+            cpu_loop_exit_sigbus(cpu, addr, type, ra);
+        }
     }
+#endif
 
     ret = g2h_vaddr(cpu, addr);
     set_helper_retaddr(ra);

@@ -841,6 +841,17 @@ void dump_core_and_abort(CPUArchState *env, int target_sig)
         setrlimit(RLIMIT_CORE, &nodump);
         (void) fprintf(stderr, "qemu: uncaught target signal %d (%s) - %s\n",
             target_sig, strsignal(host_sig), "core dumped" );
+        if (getenv("QTE_TRAP_DEBUG")) {
+            fprintf(stderr,
+                    "qemu: DEBUG crash: sig=%d pc=0x%08x ra=0x%08x "
+                    "a0=0x%08x a1=0x%08x sp=0x%08x badvaddr=0x%08x\n",
+                    target_sig, (unsigned)env->active_tc.PC,
+                    (unsigned)env->active_tc.gpr[31],
+                    (unsigned)env->active_tc.gpr[4],
+                    (unsigned)env->active_tc.gpr[5],
+                    (unsigned)env->active_tc.gpr[29],
+                    (unsigned)env->CP0_BadVAddr);
+        }
     }
 
     preexit_cleanup(env, 128 + target_sig);
@@ -1081,6 +1092,25 @@ static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
         return;
     }
     trace_user_host_signal(env, host_sig, guest_sig);
+
+    /* Contain stray cross-process guest SIGABRTs: when a guest forked
+     * child aborts (e.g. glibc detects heap corruption while fixing up
+     * the forked thread state), its raise() may target the stale
+     * LinuxThreads tid -- the parent's pid -- so the child's abort
+     * signals the parent's process.  The parent's qemu would then
+     * treat it as an uncaught target SIGABRT and kill the whole stack
+     * along with the dying child.  A child's death must not take the
+     * stack down: drop SIGABRTs whose sender is neither us nor the
+     * kernel.  The child's own abort (self-directed: si_pid == 0 or
+     * our own pid) is still delivered as usual. */
+    if (guest_sig == TARGET_SIGABRT && info->si_pid != 0
+        && info->si_pid != (pid_t)getpid()) {
+        if (getenv("QTE_TRAP_DEBUG")) {
+            fprintf(stderr, "qemu: QTE: dropped stray cross-process guest"
+                    " SIGABRT from pid %d\n", (int)info->si_pid);
+        }
+        return;
+    }
 
     host_to_target_siginfo_noswap(&tinfo, info);
     k = &ts->sigtab[guest_sig - 1];

@@ -1854,7 +1854,14 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
         cpu_unaligned_access(cpu, addr, MMU_DATA_STORE, mmu_idx, retaddr);
     }
 
-    /* Enforce qemu required alignment.  */
+    /* Enforce qemu required alignment.  On hosts whose load/store
+     * units handle misaligned accesses natively (x86), let the access
+     * proceed: guest code the real device tolerates (MIPS userland
+     * misaligned accesses, which the device kernel emulates) must not
+     * fault here - e.g. Qt/Embedded's QSpinBox path trips over an
+     * unaligned store and dies with SIGBUS under user-mode emulation
+     * while running fine on the device. */
+#if !defined(__x86_64__) && !defined(__i386__)
     if (unlikely(addr & (size - 1))) {
         /*
          * We get here if guest alignment was not requested, or was not
@@ -1864,6 +1871,7 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
          */
         goto stop_the_world;
     }
+#endif
 
     /* Finish collecting tlb flags for both read and write. */
     full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];

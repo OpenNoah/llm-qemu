@@ -28,6 +28,7 @@
 #include "user-mmap.h"
 #include "target_mman.h"
 #include "qemu/interval-tree.h"
+#include "qte-server.h"
 
 #ifdef TARGET_ARM
 #include "target/arm/cpu-features.h"
@@ -1507,6 +1508,11 @@ abi_ulong target_shmat(CPUArchState *cpu_env, int shmid,
 
         shm_region_rm_complete(shmaddr, last);
         shm_region_add(shmaddr, last);
+
+        /* QTE: the guest's pixmap cache rides in a SysV segment whose
+         * initialisation the absent QWS server would have performed;
+         * do it here, at the address the client attached at. */
+        qte_shm_cache_init_at(want, shmid);
     }
 
     /*

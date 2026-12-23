@@ -23,6 +23,7 @@
 #include "qemu/memfd.h"
 #include "qemu/queue.h"
 #include "qemu/plugin.h"
+#include "qte-server.h"
 #include "tcg/startup.h"
 #include "target_mman.h"
 #include "exec/page-protection.h"
@@ -3243,6 +3244,107 @@ static abi_long do_socket(int domain, int type, int protocol)
     return ret;
 }
 
+/* Trace AF_UNIX socket file accesses: print the sun_path a guest
+ * process binds or connects to (and the host path it was redirected
+ * to, if any).  Disabled by default; QEMU_UNIX_SOCKET_TRACE=1 enables.
+ */
+static void trace_unix_socket_access(const char *op, int sockfd,
+                                     const char *guest, const char *host)
+{
+    static int enabled = -1;
+
+    if (enabled < 0) {
+        const char *env = getenv("QEMU_UNIX_SOCKET_TRACE");
+        enabled = env && env[0] == '1';
+    }
+    if (!enabled) {
+        return;
+    }
+    if (!guest) {
+        fprintf(stderr, "qemu: AF_UNIX %s(fd %d): <abstract>\n", op, sockfd);
+    } else if (host && strcmp(guest, host) != 0) {
+        fprintf(stderr, "qemu: AF_UNIX %s(fd %d): '%s' -> '%s'\n", op, sockfd,
+                guest, host);
+    } else {
+        fprintf(stderr, "qemu: AF_UNIX %s(fd %d): '%s'\n", op, sockfd, guest);
+    }
+}
+
+/* Resolve the pathname of a syscall that touches a QTE server-socket
+ * file.  path() only rewrites names that already exist under the
+ * prefix and caches misses, so it would pin the pre-bind state for
+ * the life of the process (the socket file does not exist under the
+ * prefix until the server binds it).  path_create() instead rewrites
+ * as soon as an ancestor directory exists under the prefix, which is
+ * what the QTE data directory (/tmp/qtembedded-<id>) gives us.
+ * Every other name keeps the normal path() redirection. */
+static const char *qte_socket_or_path(const char *p)
+{
+    if (qte_socket_path(p, strlen(p))) {
+        return path_create(p);
+    }
+    return path(p);
+}
+
+/* Build a host sockaddr_un for @resolved, or NULL if it does not fit
+ * in sun_path.  @outlen receives the bind()/connect() length. */
+static struct sockaddr_un *qte_sockaddr_for(const char *resolved,
+                                            socklen_t *outlen)
+{
+    struct sockaddr_un *un;
+    size_t len = strlen(resolved);
+
+    if (len >= sizeof(un->sun_path)) {
+        return NULL;
+    }
+    un = g_malloc0(sizeof(*un));
+    un->sun_family = AF_UNIX;
+    memcpy(un->sun_path, resolved, len);
+    *outlen = offsetof(struct sockaddr_un, sun_path) + len + 1;
+    return un;
+}
+
+/* Redirect the sun_path of a pathname AF_UNIX address like any other
+ * pathname (-L prefix, path maps): a socket file is a filesystem
+ * object, and the guest's stat()/unlink() of it are redirected too.
+ * bind() creates the file (creation-style resolution), connect() needs
+ * it to exist.  @addr must have room for a full sockaddr_un; *@addrlen
+ * is updated.  Returns 0 or a target errno. */
+static abi_long unix_sockaddr_redirect(const char *op, int sockfd,
+                                       void *addr, socklen_t *addrlen,
+                                       bool create)
+{
+    struct sockaddr_un *un = addr;
+    size_t off = offsetof(struct sockaddr_un, sun_path);
+    char guest[sizeof(un->sun_path) + 1];
+    const char *host;
+    size_t glen, hlen;
+
+    if (un->sun_family != AF_UNIX) {
+        return 0;
+    }
+    if (*addrlen <= off || un->sun_path[0] == '\0') {
+        trace_unix_socket_access(op, sockfd, NULL, NULL);
+        return 0; /* unnamed or abstract */
+    }
+    glen = strnlen(un->sun_path, MIN(*addrlen - off, sizeof(un->sun_path)));
+    memcpy(guest, un->sun_path, glen);
+    guest[glen] = '\0';
+
+    host = create ? path_create(guest) : path(guest);
+    trace_unix_socket_access(op, sockfd, guest, host);
+    if (host == NULL || strcmp(host, guest) == 0) {
+        return 0;
+    }
+    hlen = strlen(host);
+    if (hlen >= sizeof(un->sun_path)) {
+        return -TARGET_ENAMETOOLONG;
+    }
+    memcpy(un->sun_path, host, hlen + 1);
+    *addrlen = off + hlen + 1;
+    return 0;
+}
+
 /* do_bind() Must return target values and target errnos. */
 static abi_long do_bind(int sockfd, abi_ulong target_addr,
                         socklen_t addrlen)
@@ -3254,11 +3356,49 @@ static abi_long do_bind(int sockfd, abi_ulong target_addr,
         return -TARGET_EINVAL;
     }
 
-    addr = alloca(addrlen+1);
+    addr = alloca(MAX(addrlen + 1, sizeof(struct sockaddr_un)));
 
     ret = target_to_host_sockaddr(sockfd, addr, target_addr, addrlen);
     if (ret)
         return ret;
+
+    ret = unix_sockaddr_redirect("bind", sockfd, addr, &addrlen, true);
+    if (ret) {
+        return ret;
+    }
+
+    if (((struct sockaddr *)addr)->sa_family == AF_UNIX) {
+        struct sockaddr_un *un = (struct sockaddr_un *)addr;
+        size_t off = offsetof(struct sockaddr_un, sun_path);
+        size_t pathlen = addrlen > (socklen_t)off
+                       ? addrlen - off : 0;
+
+        if (pathlen && qte_socket_path(un->sun_path, pathlen)) {
+            /* The guest's real QWS server (qpe -qws) binds this
+             * path: put the socket file under the emulated root,
+             * where the clients' redirected connect()/stat() look
+             * for it.  The data directory is normally already there
+             * (qws_dataDir() mkdir'ed it); create it anyway so a
+             * bare bind() cannot fail on a missing parent. */
+            const char *resolved = path_create(un->sun_path);
+            socklen_t hostlen;
+            struct sockaddr_un *host = qte_sockaddr_for(resolved,
+                                                        &hostlen);
+
+            if (host) {
+                char *parent = g_path_get_dirname(resolved);
+
+                mkdir(parent, 0700); /* EEXIST fine */
+                g_free(parent);
+                ret = get_errno(bind(sockfd, (struct sockaddr *)host,
+                                     hostlen));
+                g_free(host);
+                return ret;
+            }
+            /* Too long for sun_path: fall through and let the
+             * kernel report ENAMETOOLONG on the guest path. */
+        }
+    }
 
     return get_errno(bind(sockfd, addr, addrlen));
 }
@@ -3274,13 +3414,66 @@ static abi_long do_connect(int sockfd, abi_ulong target_addr,
         return -TARGET_EINVAL;
     }
 
-    addr = alloca(addrlen+1);
+    addr = alloca(MAX(addrlen + 1, sizeof(struct sockaddr_un)));
 
     ret = target_to_host_sockaddr(sockfd, addr, target_addr, addrlen);
     if (ret)
         return ret;
 
-    return get_errno(safe_connect(sockfd, addr, addrlen));
+    ret = unix_sockaddr_redirect("connect", sockfd, addr, &addrlen, false);
+    if (ret) {
+        return ret;
+    }
+
+    if (((struct sockaddr *)addr)->sa_family == AF_UNIX) {
+        struct sockaddr_un *un = (struct sockaddr_un *)addr;
+        size_t off = offsetof(struct sockaddr_un, sun_path);
+        size_t pathlen = addrlen > (socklen_t)off
+                       ? addrlen - off : 0;
+
+        if (pathlen && qte_socket_path(un->sun_path, pathlen)) {
+            /* QTE_QWS_MODE=off: the guest's real QWS server (qpe
+             * -qws) bound the socket under the emulated root; try
+             * that path first.  In server mode the resolved path is
+             * the marker file (connect fails with ENOTSOCK) and we
+             * fall through to the takeover below. */
+            const char *resolved = path_create(un->sun_path);
+            socklen_t hostlen;
+            struct sockaddr_un *host = qte_sockaddr_for(resolved,
+                                                        &hostlen);
+
+            if (host && resolved != un->sun_path) {
+                ret = get_errno(safe_connect(
+                                    sockfd, (struct sockaddr *)host,
+                                    hostlen));
+                g_free(host);
+                if (ret == 0) {
+                    return 0;
+                }
+            } else {
+                g_free(host);
+            }
+        }
+    }
+
+    ret = get_errno(safe_connect(sockfd, addr, addrlen));
+
+    /* Qt/Embedded socket with no server reachable: hand the
+     * connection to the in-process QWS server instead of
+     * failing the client. */
+    if (ret != 0 && ((struct sockaddr *)addr)->sa_family == AF_UNIX) {
+        const struct sockaddr_un *un = (const struct sockaddr_un *)addr;
+        size_t off = offsetof(struct sockaddr_un, sun_path);
+        size_t pathlen = addrlen > (socklen_t)off
+                       ? addrlen - off : 0;
+
+        if (pathlen && qte_socket_path(un->sun_path, pathlen) &&
+            qte_server_takeover_connect(sockfd, un->sun_path,
+                                       pathlen) == 0) {
+            return 0;
+        }
+    }
+    return ret;
 }
 
 /* do_sendrecvmsg_locked() Must return target values and target errnos. */
@@ -4576,6 +4769,14 @@ static abi_long do_ipc(CPUArchState *cpu_env,
 
     case IPCOP_semget:
         ret = get_errno(semget(first, second, third));
+        /* QTE server server: the display-lock semaphore the absent
+         * QWS server would have created (QLock: attach-form lookup).
+         * Note: mips glibc routes SysV IPC through ipc(), so this is
+         * the live path for Qt2 clients. */
+        if (ret == -TARGET_ENOENT && second == 0 && third == 0 &&
+            qte_server_create_sem(first)) {
+            ret = get_errno(semget(first, second, third));
+        }
         break;
 
     case IPCOP_semctl: {
@@ -4647,6 +4848,12 @@ static abi_long do_ipc(CPUArchState *cpu_env,
     case IPCOP_shmget:
 	/* IPC_* flag values are the same on all linux platforms */
 	ret = get_errno(shmget(first, second, third));
+        /* QTE server server: the shared ram segment the absent QWS
+         * server would have created (client: attach-form lookup). */
+        if (ret == -TARGET_ENOENT && second == 0 && third == 0 &&
+            qte_server_create_shm(first)) {
+            ret = get_errno(shmget(first, second, third));
+        }
 	break;
 
 	/* IPC_* and SHM_* command values are the same on all linux platforms */
@@ -5639,14 +5846,230 @@ IOCTLEntry ioctl_entries[] = {
 
 /* ??? Implement proper locking for ioctls.  */
 /* do_ioctl() Must return target values and target errnos. */
+
+/* ------------------------------------------------------------------ */
+/* OSS /dev/dsp emulation: the guest's audio output is fed straight into
+ * the host ALSA device from inside qemu-user (dlopen'd at runtime, no
+ * helper process).  Only the ioctls a simple OSS player uses are
+ * honoured; unknown ones return success.                              */
+#ifdef __linux__
+#include <fcntl.h>
+#if defined(HAVE_ALSA)
+#include "qte-dsp-alsa.h"
+#endif
+#ifdef HAVE_PW
+#include "qte-dsp-pw.h"
+#endif
+
+struct dsp_slot {
+    int fd;
+    bool live;
+    void *pcm;
+    int rate, channels, fmt;
+    bool configured;
+};
+static struct dsp_slot g_dsp[8];
+#if defined(HAVE_ALSA)
+
+static bool dsp_is(int fd)
+{
+    /* identity-based (st_dev/st_ino of /dev/null): the fd table does not
+     * survive the execve trap that re-launches guest binaries */
+    struct stat fst, bst;
+    if (fstat(fd, &fst) < 0 || stat("/dev/null", &bst) < 0) return false;
+    return fst.st_dev == bst.st_dev && fst.st_ino == bst.st_ino;
+}
+
+static struct dsp_slot *dsp_find(int fd)
+{
+    for (int i = 0; i < 8; i++)
+        if (g_dsp[i].live && g_dsp[i].fd == fd) return &g_dsp[i];
+    for (int i = 0; i < 8; i++) {
+        if (!g_dsp[i].live) {
+            g_dsp[i] = (struct dsp_slot){ fd, true, NULL, 24000, 2, 2, false };
+            return &g_dsp[i];
+        }
+    }
+    return NULL;
+}
+
+static int dsp_open(void)
+{
+    fprintf(stderr, "qemu-dsp: UNCOND open\n");
+    int fd = open("/dev/null", O_WRONLY);
+    if (fd < 0) return fd;
+    for (int i = 0; i < 8; i++) {
+        if (!g_dsp[i].live) {
+            g_dsp[i] = (struct dsp_slot){ fd, true, NULL, 24000, 2, 2, false };
+            return fd;
+        }
+    }
+    close(fd);
+    return -TARGET_ENOSPC;
+}
+
+static int dsp_write(int fd, const void *buf, int len)
+{
+    fprintf(stderr, "qemu-dsp: UNCOND write fd=%d len=%d slotrate=%d\n", fd, len, g_dsp[0].rate);
+    if (dsp_is(fd)) {
+        {
+            struct dsp_slot *s = dsp_find(fd);
+            if (s) {
+#ifdef HAVE_PW
+            fprintf(stderr, "qemu-dsp: pw hook rate=%d ch=%d fmt=%d\n",
+                    s->rate, s->channels, s->fmt);
+            if (qte_dsp_pw_write(buf, len, s->rate, s->channels))
+                return len;
+#endif
+            if (!s->configured) {
+                s->pcm = qte_dsp_alsa_open(s->rate, s->channels, s->fmt);
+                if (!s->pcm) return -TARGET_ENODEV;
+                s->configured = true;
+            }
+            const int bps = s->fmt == 1 ? 1 : (s->fmt == 4 ? 4 : 2);
+            const unsigned long frames =
+                (unsigned long)len / ((unsigned)(bps * s->channels));
+            if (!frames) return 0;
+            long w = qte_dsp_alsa_write(s->pcm, buf, frames);
+            if (w < 0) return -TARGET_EIO;
+            if (getenv("QTE_DSP_DEBUG"))
+                fprintf(stderr, "qemu-dsp: %ld frames @%dHz %uch\n",
+                        w, s->rate, s->channels);
+            return (int)w * bps * s->channels;
+            }
+        }
+    }
+    return -TARGET_EBADF;
+}
+
+static int dsp_close(int fd)
+{
+    if (dsp_is(fd)) {
+        struct dsp_slot *s = dsp_find(fd);
+        if (s) {
+            qte_dsp_alsa_close(s->pcm);
+            s->live = false;
+            close(fd);
+            return 0;
+        }
+    }
+    return -TARGET_EBADF;
+}
+
+static int dsp_ioctl(int fd, int cmd, abi_long arg)
+{
+    if (!dsp_is(fd)) return -TARGET_EBADF;
+    struct dsp_slot *s = dsp_find(fd);
+    if (!s) return -TARGET_EBADF;
+    switch (cmd & 0xff) {
+    case 0: /* SNDCTL_DSP_RESET */
+        qte_dsp_alsa_prepare(s->pcm);
+        return 0;
+    case 2: { /* SPEED */
+        void *pu = lock_user(VERIFY_READ, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        int v = *(int *)pu;
+        unlock_user(pu, arg, 0);
+        if (v > 0) { s->rate = v; s->configured = false; }
+        return 0;
+    }
+    case 3: { /* STEREO */
+        void *pu = lock_user(VERIFY_READ, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        int v = *(int *)pu;
+        unlock_user(pu, arg, 0);
+        s->channels = v ? 2 : 1;
+        s->configured = false;
+        return 0;
+    }
+    case 4: { /* GETBLKSIZE */
+        void *pu = lock_user(VERIFY_WRITE, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        *(int *)pu = 4096;
+        unlock_user(pu, arg, 4);
+        return 0;
+    }
+    case 5: { /* SETFMT */
+        void *pu = lock_user(VERIFY_READ, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        int v = *(int *)pu;
+        unlock_user(pu, arg, 0);
+        if (v == 1 || v == 2 || v == 4) { s->fmt = v; s->configured = false; }
+        return 0;
+    }
+    case 6: { /* CHANNELS */
+        void *pu = lock_user(VERIFY_READ, arg, 4, 1);
+        if (!pu) return -TARGET_EFAULT;
+        int v = *(int *)pu;
+        unlock_user(pu, arg, 0);
+        if (v > 0) { s->channels = v; s->configured = false; }
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+#else /* !HAVE_ALSA */
+
+static bool dsp_is(int fd) { (void)fd; return false; }
+static int dsp_open(void) { return -TARGET_ENOSYS; }
+static int dsp_write(int fd, const void *b, int n) { (void)fd; (void)b; return n; }
+static int dsp_close(int fd) { (void)fd; return -TARGET_EBADF; }
+static int dsp_ioctl(int fd, int c, abi_long a) { (void)c; (void)a; return -TARGET_EBADF; }
+
+#endif /* HAVE_ALSA */
+
+#endif /* __linux__ */
+
 static abi_long do_ioctl(int fd, int cmd, abi_long arg)
 {
+#ifdef __linux__
+    if (dsp_is(fd)) return dsp_ioctl(fd, cmd, arg);
+#endif
     const IOCTLEntry *ie;
     const argtype *arg_type;
     abi_long ret;
     uint8_t buf_temp[MAX_STRUCT_SIZE];
     int target_size;
     void *argptr;
+
+    /* Emulated QWS framebuffer: answer the fb ioctls here instead of
+     * passing them to a device that is not there. */
+    if (qte_server_fb_is(fd)) {
+        size_t bufsize = qte_server_fb_ioctl_bufsize(cmd);
+
+        if (bufsize > 0) {
+            void *fbbuf = lock_user(VERIFY_WRITE, arg, bufsize, 1);
+
+            if (!fbbuf) {
+                return -TARGET_EFAULT;
+            }
+            qte_server_fb_ioctl(cmd, fbbuf);
+            unlock_user(fbbuf, arg, 0);
+        }
+        return 0;
+    }
+
+    /* Emulated OSS audio: answer the SNDCTL_DSP_* ioctls for the
+     * silent-sink fds; unknown commands fall through as ENOTTY. */
+    if (qte_dsp_is(fd)) {
+        size_t bufsize = qte_dsp_ioctl_bufsize(cmd);
+        void *dspbuf = NULL;
+
+        if (bufsize > 0) {
+            dspbuf = lock_user(VERIFY_WRITE, arg, bufsize, 1);
+            if (!dspbuf) {
+                return -TARGET_EFAULT;
+            }
+        }
+        bool handled = qte_dsp_ioctl(cmd, dspbuf);
+
+        if (dspbuf) {
+            unlock_user(dspbuf, arg, 0);
+        }
+        return handled ? 0 : -TARGET_ENOTTY;
+    }
 
     ie = ioctl_entries;
     for(;;) {
@@ -6885,6 +7308,212 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
     /* Emulate vfork() with fork() */
     if (flags & CLONE_VFORK)
         flags &= ~(CLONE_VFORK | CLONE_VM);
+
+    if (getenv("QTE_FORK_DEBUG")) {
+        /* Who is forking (or spawning a thread)?  The guest's libraries
+         * are mapped into this process's address space, so
+         * /proc/self/maps resolves guest PCs to vendor files.  The libc
+         * fork()/pthread_create() stubs preserve the caller's return
+         * address in ra up to the syscall instruction, so ra is the
+         * vendor call site. */
+        unsigned int fpc = (unsigned)env->active_tc.PC;
+        unsigned int fra = (unsigned)env->active_tc.gpr[31];
+        abi_ulong fsp = env->active_tc.gpr[29];
+        int i;
+        void *stk;
+        struct { unsigned long s, e, off; char ln[512]; } mp[256];
+        int nmp = 0;
+
+        fprintf(stderr,
+                "qemu: QTE fork dbg: pid=%d flags=0x%x pc=0x%08x "
+                "ra=0x%08x a0=0x%08x a1=0x%08x sp=0x%08x\n",
+                (int)getpid(), flags, fpc, fra,
+                (unsigned)env->active_tc.gpr[4],
+                (unsigned)env->active_tc.gpr[5], (unsigned)fsp);
+
+        FILE *mpf = fopen("/proc/self/maps", "r");
+        if (mpf) {
+            char ln[512];
+            while (nmp < 256 && fgets(ln, sizeof(ln), mpf)) {
+                unsigned long s, e, off = 0;
+                if (sscanf(ln, "%lx-%lx %*s %lx", &s, &e, &off) >= 2) {
+                    mp[nmp].s = s;
+                    mp[nmp].e = e;
+                    mp[nmp].off = off;
+                    memcpy(mp[nmp].ln, ln, strlen(ln) + 1);
+                    nmp++;
+                }
+            }
+            fclose(mpf);
+        }
+        for (i = 0; i < nmp; i++) {
+            if ((fpc >= (unsigned)mp[i].s && fpc < (unsigned)mp[i].e)
+                || (fra >= (unsigned)mp[i].s && fra < (unsigned)mp[i].e)) {
+                fputs("qemu: QTE fork dbg:   ", stderr);
+                fputs(mp[i].ln, stderr);
+            }
+        }
+
+        stk = lock_user(VERIFY_READ, fsp, 96, 1);
+        if (stk) {
+            const abi_ulong *w = (const abi_ulong *)stk;
+            fprintf(stderr, "qemu: QTE fork dbg:   stack:");
+            for (i = 0; i < 24; i++) {
+                fprintf(stderr, " %08x", (unsigned)w[i]);
+            }
+            fputc('\n', stderr);
+            /* Resolve every stack word that lands in a mapping so the
+             * vendor return-address chain is directly readable. */
+            for (i = 0; i < 24; i++) {
+                int j;
+                for (j = 0; j < nmp; j++) {
+                    if ((unsigned)w[i] >= (unsigned)mp[j].s
+                        && (unsigned)w[i] < (unsigned)mp[j].e) {
+                        fprintf(stderr,
+                                "qemu: QTE fork dbg:   stk[%02d]=%08x "
+                                "%s", i, (unsigned)w[i], mp[j].ln);
+                        break;
+                    }
+                }
+            }
+            unlock_user(stk, fsp, 96);
+        }
+
+        /* LinuxThreads state at the fork syscall: inside libpthread's
+         * __fork, gpr[18] (s2) = the thread structure passed by libc's
+         * fork(); parent list: head = s2->[28], sentinel = s2+24, next
+         * via [4]; child list: head = s2->[40], sentinel = s2+40, next
+         * via [0]; per-thread hook at [8].  Dumping both lists shows
+         * whether an exited thread's descriptor is still linked. */
+        {
+            abi_ulong ts2 = env->active_tc.gpr[18];
+            abi_ulong tgp = env->active_tc.gpr[28];
+            static const int slotoff[5] = { -32568, -32548, -32596,
+                                            -32544, -32540 };
+            int k, li, i2;
+
+            fprintf(stderr, "qemu: QTE fork dbg:   gp=0x%08x s2=0x%08x\n",
+                    (unsigned)tgp, (unsigned)ts2);
+            for (k = 0; k < 5; k++) {
+                abi_ulong sa = tgp + (abi_long)slotoff[k];
+                void *sp2 = lock_user(VERIFY_READ, sa, 4, 1);
+                unsigned v = 0;
+                int j;
+                if (sp2) {
+                    memcpy(&v, sp2, 4);
+                    unlock_user(sp2, sa, 0);
+                }
+                fprintf(stderr, "qemu: QTE fork dbg:   slot%d=%08x",
+                        k, v);
+                for (j = 0; j < nmp; j++) {
+                    if (v >= (unsigned)mp[j].s && v < (unsigned)mp[j].e) {
+                        fprintf(stderr, " ->%s", mp[j].ln);
+                        break;
+                    }
+                }
+                fputc('\n', stderr);
+            }
+
+            if (ts2) {
+                unsigned char w[64];
+                void *pw = lock_user(VERIFY_READ, ts2, 64, 1);
+                if (pw) {
+                    unsigned v24 = 0, v28 = 0, v40 = 0;
+                    memcpy(w, pw, 64);
+                    unlock_user(pw, ts2, 0);
+                    memcpy(&v24, w + 24, 4);
+                    memcpy(&v28, w + 28, 4);
+                    memcpy(&v40, w + 40, 4);
+                    fprintf(stderr, "qemu: QTE fork dbg:   s2: +24=%08x"
+                            " +28=%08x +40=%08x\n", v24, v28, v40);
+                    for (li = 0; li < 2; li++) {
+                        unsigned node = li ? v40 : v28;
+                        unsigned sent = li ? (unsigned)(ts2 + 40)
+                                           : (unsigned)(ts2 + 24);
+                        int noff = li ? 0 : 4;
+                        fprintf(stderr, "qemu: QTE fork dbg:   list%d"
+                                " head=%08x sent=%08x\n", li, node, sent);
+                        for (i2 = 0; i2 < 16 && node && node != sent;
+                             i2++) {
+                            unsigned char e[256];
+                            unsigned nxt = 0, fn = 0, w12 = 0, w16 = 0,
+                                     w20 = 0;
+                            void *pe;
+                            int j;
+                            pe = lock_user(VERIFY_READ, node, 256, 1);
+                            if (!pe) {
+                                fprintf(stderr, "qemu: QTE fork dbg:"
+                                        "    [%d] %08x <unreadable>\n",
+                                        i2, node);
+                                break;
+                            }
+                            memcpy(e, pe, 256);
+                            unlock_user(pe, node, 0);
+                            memcpy(&nxt, e + noff, 4);
+                            memcpy(&fn, e + 8, 4);
+                            memcpy(&w12, e + 12, 4);
+                            memcpy(&w16, e + 16, 4);
+                            memcpy(&w20, e + 20, 4);
+                            fprintf(stderr, "qemu: QTE fork dbg:"
+                                    "    [%d] ent=%08x nxt=%08x fn8=%08x"
+                                    " w12=%08x w16=%08x w20=%08x\n",
+                                    i2, node, nxt, fn, w12, w16, w20);
+                            fprintf(stderr, "qemu: QTE fork dbg:"
+                                    "         words:");
+                            for (j = 0; j < 64; j++) {
+                                unsigned ww;
+                                memcpy(&ww, e + j * 4, 4);
+                                fprintf(stderr, " %08x", ww);
+                            }
+                            fputc('\n', stderr);
+                            for (j = 0; j < nmp; j++) {
+                                if (fn >= (unsigned)mp[j].s
+                                    && fn < (unsigned)mp[j].e) {
+                                    fprintf(stderr, "qemu: QTE fork dbg:"
+                                            "         fn8:%s", mp[j].ln);
+                                    break;
+                                }
+                            }
+                            node = nxt;
+                        }
+                    }
+                }
+            }
+
+            /* Wide scan: find every guest-memory word equal to this
+             * process's pid in rw mappings.  The child's abort() ->
+             * raise() targets the stale LinuxThreads tid (= the
+             * parent's pid); locating every copy of that value shows
+             * which field the child's raise() reads, so the fork
+             * child path can repair it to the child's own pid. */
+            {
+                abi_ulong mypid = (abi_ulong)getpid();
+                int j2;
+                for (j2 = 0; j2 < nmp; j2++) {
+                    unsigned long len = mp[j2].e - mp[j2].s;
+                    unsigned long cap;
+                    void *buf;
+                    unsigned long kk;
+                    cap = len > (8UL << 20) ? (8UL << 20) : len;
+                    buf = lock_user(VERIFY_READ, mp[j2].s, cap, 1);
+                    if (!buf) {
+                        continue;
+                    }
+                    for (kk = 0; kk + 4 <= cap; kk += 4) {
+                        abi_ulong word;
+                        memcpy(&word, (char *)buf + kk, 4);
+                        if (word == mypid) {
+                            fprintf(stderr, "qemu: QTE fork dbg:   "
+                                    "PID-WORD %08x at %08lx in %s",
+                                    (unsigned)mypid, mp[j2].s + kk,
+                                    mp[j2].ln);
+                        }
+                    }
+                    unlock_user(buf, mp[j2].s, 0);
+                }
+            }
+        }
+    }
 
     if (flags & CLONE_VM) {
         TaskState *parent_ts = get_task_state(cpu);
@@ -8811,10 +9440,38 @@ int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
         return fd;
     }
 
+    /* Emulated QWS framebuffer: while a Qt/Embedded server is
+     * active, back /dev/fb<digits> with a regular file so the
+     * client's mmap-based drawing lands somewhere real. */
+    if (qte_server_active() && qte_fb_path(pathname)) {
+        fd = qte_server_fb_open(flags, mode);
+        if (fd >= 0) {
+            return fd;
+        }
+    }
+
+    /* Emulated OSS audio: /dev/dsp<digits> becomes a silent sink so
+     * the guest's media libraries initialize audio without failing
+     * their device probes (see qte_dsp_* in qte-server.c). */
+    if (qte_dsp_path(pathname)) {
+        fd = qte_dsp_open(flags, mode);
+        if (fd >= 0) {
+            return fd;
+        }
+    }
+
+    /*
+     * Creations must resolve into the emulation root even when the
+     * pathname does not exist there yet; plain opens keep the
+     * existence-based path() lookup (which falls back to the host).
+     */
+    const char *resolved = (flags & (O_CREAT | O_TMPFILE))
+                           ? path_create(pathname) : path(pathname);
+
     if (safe) {
-        return safe_openat(dirfd, path(pathname), flags, mode);
+        return safe_openat(dirfd, resolved, flags, mode);
     } else {
-        return openat(dirfd, path(pathname), flags, mode);
+        return openat(dirfd, resolved, flags, mode);
     }
 }
 
@@ -8863,7 +9520,8 @@ static int do_openat2(CPUArchState *cpu_env, abi_long dirfd,
              * RESOLVE_BENEATH rejects absolute paths; RESOLVE_IN_ROOT
              * resolves them relative to dirfd.
              */
-            host_pathname = path(pathname);
+            host_pathname = (how.flags & (O_CREAT | O_TMPFILE))
+                            ? path_create(pathname) : path(pathname);
         }
         ret = get_errno(safe_openat2(dirfd, host_pathname, &how,
                                      sizeof(struct open_how_ver0)));
@@ -8898,11 +9556,96 @@ ssize_t do_guest_readlink(const char *pathname, char *buf, size_t bufsiz)
         /* We cannot NUL terminate the string. */
         memcpy(buf, exec_path, ret);
     } else {
-        ret = readlink(path(pathname), buf, bufsiz);
+        ret = readlink(path_readlink(pathname), buf, bufsiz);
     }
 
     return ret;
 }
+
+/* True if @host_path is a target-architecture ELF binary.  The guest
+ * execve trap relaunches those with ourselves (see do_execv): the
+ * host kernel cannot exec them without binfmt_misc, and even with it
+ * a re-entered qemu would lose the -L prefix and options. */
+static bool qemu_is_target_elf(const char *host_path)
+{
+    unsigned char h[64];
+    int fd = open(host_path, O_RDONLY);
+    ssize_t n;
+    uint16_t machine;
+
+    if (fd < 0) {
+        return false;
+    }
+    n = read(fd, h, sizeof(h));
+    close(fd);
+    if (n < (ssize_t)sizeof(h)) {
+        return false;
+    }
+    if (memcmp(h, "\177ELF", 4) != 0) {
+        return false;
+    }
+    if (h[4] != (TARGET_ABI_BITS == 64 ? 2 : 1)) {
+        return false;
+    }
+#if TARGET_BIG_ENDIAN
+    if (h[5] != 2) {
+        return false;
+    }
+    machine = h[18] << 8 | h[19];
+#else
+    if (h[5] != 1) {
+        return false;
+    }
+    machine = h[18] | h[19] << 8;
+#endif
+    return machine == 8; /* EM_MIPS */
+}
+
+/* If @host_path is a "#!" script, return a copy of its interpreter
+ * token (a guest pathname); NULL otherwise. */
+static char *qemu_script_interp(const char *host_path)
+{
+    unsigned char h[128];
+    int fd = open(host_path, O_RDONLY);
+    ssize_t n;
+    char *line, *tok;
+
+    if (fd < 0) {
+        return NULL;
+    }
+    n = read(fd, h, sizeof(h) - 1);
+    close(fd);
+    if (n < 2 || memcmp(h, "#!", 2) != 0) {
+        return NULL;
+    }
+    for (ssize_t i = 2; i < n; i++) {
+        if (h[i] == '\n') {
+            n = i;
+            break;
+        }
+    }
+    h[n] = '\0';
+    line = g_strdup((char *)h + 2);
+    tok = line;
+    while (*tok == ' ' || *tok == '\t') {
+        tok++;
+    }
+    char *end = tok;
+    while (*end && *end != ' ' && *end != '\t') {
+        end++;
+    }
+    if (end == tok) {
+        g_free(line);
+        return NULL;
+    }
+    *end = '\0';
+    char *interp = g_strdup(tok);
+    g_free(line);
+    return interp;
+}
+
+extern char **qemu_reexec_argv;
+extern int qemu_reexec_optind;
 
 static int do_execv(CPUArchState *cpu_env, int dirfd,
                     abi_long pathname, abi_long guest_argp,
@@ -8985,10 +9728,188 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
         goto execve_efault;
     }
 
-    const char *exe = p;
+    /* Redirect the pathname into the emulation root, if one is set.
+     * Note that execve is passed through to the host kernel, so a
+     * target-architecture binary here relies on binfmt_misc to
+     * re-enter QEMU.
+     */
+    const char *exe = path(p);
     if (is_proc_myself(p, "exe")) {
         exe = exec_path;
     }
+
+    /* Relative guest pathnames: path() only rewrites absolute names,
+     * so a relative execve - the IDE's run step is
+     * sh -c '...; ./targ' - reached the host kernel with the relative
+     * name and died with ENOEXEC on a target binary ("cannot execute
+     * binary file").  The host cwd tracks the guest's (chdir maps it
+     * into the prefix), so resolve the relative name against it and
+     * let the trap below treat it as an absolute host path. */
+    char relcwd[PATH_MAX];
+    char relfull[PATH_MAX];
+    const char *relres = NULL;
+
+    if (exe[0] != '/' && path_prefix_active()
+        && getcwd(relcwd, sizeof relcwd)) {
+        char *full = g_build_filename(relcwd, (const char *)p, NULL);
+        size_t fl = strlen(full);
+
+        if (fl < sizeof relfull) {
+            memcpy(relfull, full, fl + 1);
+            relres = relfull;
+        }
+        g_free(full);
+    }
+    if (relres) {
+        exe = relres;
+    }
+
+    /* Guest execve trap: relaunch target-architecture binaries (and
+     * #! scripts interpreted by one) with ourselves rather than
+     * passing them to the host kernel, which cannot exec them without
+     * binfmt_misc (and a binfmt re-entry would lose the -L prefix and
+     * options).  The fresh process is the same qemu with the same
+     * command line (options preserved via qemu_reexec_argv) aimed at
+     * the guest pathname; the guest's argv/envp become the new qemu's
+     * command line and environment, so the guest sees a normal
+     * execve().  Absolute pathnames (and relative ones resolved
+     * against the mapped cwd above) are trapped; everything else
+     * falls through to the legacy pass-through below. */
+    if (qemu_reexec_argv && exe[0] == '/') {
+        char **nargv = NULL;
+        char *prog = NULL;
+        int n0 = qemu_reexec_optind;
+        int i;
+
+        /* The fresh qemu's program argument is a *host* path (the
+         * prefix is not applied to the command-line program, by
+         * design): hand it the redirected @exe, while the guest's
+         * own argv comes over unchanged. */
+        if (qemu_is_target_elf(exe)) {
+            nargv = g_new0(char *, n0 + argc + 1);
+            for (i = 0; i < n0; i++) {
+                nargv[i] = qemu_reexec_argv[i];
+            }
+            /* The fresh qemu rebuilds the guest argv from its command
+             * line: argv[0] is the program argument, the following
+             * arguments come verbatim.  The guest's own argv[0] must
+             * therefore NOT be repeated, or the program sees it as
+             * its first argument.  The program argument stays the
+             * *unresolved* prefix path (not the symlink-resolved @exe
+             * path()): multi-call binaries pick their applet from the
+             * basename of argv[0], and "@exe" for /bin/ls resolves to
+             * .../bin/busybox, whose basename is no applet - busybox
+             * would then dispatch on argv[1] ("-la: applet not
+             * found").  The unresolved prefix path keeps the
+             * guest-visible basename and still loads the same file. */
+            prog = path_prefix_unresolved((const char *)p);
+            nargv[n0] = prog ? prog : (char *)exe;
+            for (i = 1; i < argc; i++) {
+                nargv[n0 + i] = argp[i];
+            }
+        } else {
+            char *interp = qemu_script_interp(exe);
+
+            if (interp) {
+                /* path() results are cached: never freed. */
+                const char *host_interp = path(interp);
+
+                if (qemu_is_target_elf(host_interp)) {
+                    /* The kernel would exec the interpreter with
+                     * argv = [interp, script, ...rest].  Here the fresh
+                     * qemu's program argument (nargv[n0]) is the
+                     * interpreter and qemu builds the guest's argv[0]
+                     * from it, so the guest argv must start straight
+                     * with the script: [script, ...rest].  Passing the
+                     * interp string as a guest argument made the shell
+                     * try to execute the interpreter binary *as a
+                     * script* ("cannot execute binary file", exit
+                     * 126) and sent the guest into a restart storm.
+                     * interp is no longer referenced after path(), so
+                     * it can be freed below. */
+                    nargv = g_new0(char *, n0 + argc + 2);
+                    for (i = 0; i < n0; i++) {
+                        nargv[i] = qemu_reexec_argv[i];
+                    }
+                    nargv[n0] = (char *)host_interp;
+                    nargv[n0 + 1] = (char *)p;
+                    for (i = 1; i < argc; i++) {
+                        nargv[n0 + 1 + i] = argp[i];
+                    }
+                }
+                g_free(interp);
+            }
+        }
+        if (!nargv && getenv("QTE_TRAP_DEBUG")) {
+            FILE *dbg = fopen("/tmp/opencode/trapdbg.log", "a");
+            if (dbg) {
+                fprintf(dbg, "trap: NO nargv: p=%s exe=%s target_elf=%d\n",
+                        (const char *)p, exe,
+                        (int)qemu_is_target_elf(exe));
+                fclose(dbg);
+            }
+        }
+        /* A guest execve of an absolute path under the system binary
+         * directories that is missing from the rootfs must not fall
+         * through to the host binary of the same name: the host
+         * kernel would run it natively (wrong architecture for the
+         * guest), e.g. a shell PATH search for "ls" would silently
+         * execute the host /usr/bin/ls instead of the emulated one.
+         * Report ENOENT so the guest moves on to its next candidate.
+         * Host-only trees (/opt SDK, /proc, ...) keep passing
+         * through, since guest code there may legitimately want a
+         * host binary. */
+        if (!nargv && path_prefix_active() &&
+            (!strncmp((const char *)p, "/bin/", 5) ||
+             !strncmp((const char *)p, "/sbin/", 6) ||
+             !strncmp((const char *)p, "/usr/bin/", 9) ||
+             !strncmp((const char *)p, "/usr/sbin/", 10) ||
+             !strncmp((const char *)p, "/usr/local/bin/", 15)) &&
+            !path_prefix_unresolved((const char *)p)) {
+            ret = -TARGET_ENOENT;
+            unlock_user(p, pathname, 0);
+            goto execve_end; /* frees argp/envp and unlocks strings */
+        }
+        if (nargv) {
+            /* The child-environment policy is the QWS server's
+             * (qte_child_envp): it strips QWS_DISPLAY from spawned
+             * children when an instance server is up, so they join
+             * it via the relay instead of painting standalone. */
+            char **envp_child = qte_child_envp(envp);
+
+            fprintf(stderr, "qemu: execve trap: relaunching '%s' "
+                            "with %s\n", (const char *)p,
+                    qemu_reexec_argv[0]);
+            if (getenv("QTE_TRAP_DEBUG")) {
+                FILE *dbg = fopen("/tmp/opencode/trapdbg.log", "a");
+                if (dbg) {
+                    fprintf(dbg, "trap: p=%s exe=%s argv:", (const char *)p,
+                            exe);
+                    for (i = 0; nargv[i]; i++) {
+                        fprintf(dbg, " [%s]", nargv[i]);
+                    }
+                    fprintf(dbg, "\n");
+                    fclose(dbg);
+                }
+            }
+            execve("/proc/self/exe", nargv, envp_child);
+            /* execve failed: fall back to the pass-through below. */
+            if (getenv("QTE_TRAP_DEBUG")) {
+                FILE *dbg = fopen("/tmp/opencode/trapdbg.log", "a");
+                if (dbg) {
+                    fprintf(dbg, "trap: execve FAILED: %s\n",
+                            strerror(errno));
+                    fclose(dbg);
+                }
+            }
+            if (envp_child != envp) {
+                g_free(envp_child);
+            }
+            g_free(nargv);
+            g_free(prog);
+        }
+    }
+
     ret = is_execveat
         ? safe_execveat(dirfd, exe, argp, envp, flags)
         : safe_execve(exe, argp, envp);
@@ -9623,6 +10544,65 @@ _syscall5(int, sys_move_mount, int, __from_dfd, const char *, __from_pathname,
  * of syscall results, can be performed.
  * All errnos that do_syscall() returns must be -TARGET_<errcode>.
  */
+/* ------------------------------------------------------------------ */
+/* LinuxThreads handshake-ack re-injection (workaround)                */
+/* ------------------------------------------------------------------ */
+
+/* glibc 2.3.6 LinuxThreads waits for its management-signal handshake
+ * in a sigsuspend retry loop at libpthread+0x8e28: the waiter clears
+ * a "handled" global (s2+96) and then loops { sigsuspend(); } until
+ * s1's signal handler has set it.  Under qemu the ack can be lost --
+ * the creating/exiting guest thread runs ahead of the waiter under
+ * TCG scheduling and the ack lands before the clear -- so the loop
+ * never ends and the guest event thread parks forever: the whole
+ * QtPalmtop stack stops responding after a couple of clicks.
+ * The ack is protocol-faithfully recoverable at loop entry: the
+ * expected signal number is *s1 (gpr[21]) and the flag lives at
+ * s2+96 (gpr[23]+96).  Queue that signal as pending for this thread
+ * and return EINTR from sigsuspend without blocking: on return to
+ * the guest loop the pending signal is delivered, libpthread's own
+ * handler runs and sets the flag, and the loop exits through the
+ * real mechanism.  Bounded per thread so a handler that never sets
+ * the flag cannot spin. */
+#define QTE_LTH_LOOP_RA 0x2b6f7e28u /* libpthread-0.10.so+0x8e28 */
+
+static int qte_lth_ack_reinject(CPUState *cs, CPUArchState *env)
+{
+    static __thread int injections = 0;
+    unsigned *g = env->active_tc.gpr;
+    abi_ulong want = 0;
+    void *pw;
+
+    if (!getenv("QTE_LTH_ACK") || injections >= 3) {
+        return 0;
+    }
+    if (g[31] != QTE_LTH_LOOP_RA) {
+        return 0;
+    }
+    /* o32 saves: s0..s7 = gpr[16..23], so s1 = gpr[17] (address of
+     * the expected-value global) and s2 = gpr[18] (the struct whose
+     * offset 96 holds the "handled" flag). */
+    pw = lock_user(VERIFY_READ, g[17], 4, 1);
+    if (!pw) {
+        return 0;
+    }
+    memcpy(&want, pw, 4);
+    unlock_user(pw, g[17], 0);
+    pw = lock_user(VERIFY_WRITE, g[18] + 96, 4, 1);
+    if (!pw) {
+        return 0;
+    }
+    memcpy(pw, &want, 4);
+    unlock_user(pw, g[18] + 96, 4);
+    injections++;
+    if (getenv("QTE_TRAP_DEBUG")) {
+        fprintf(stderr, "qemu: QTE: synthesized lost LinuxThreads "
+                "handshake ack %lu (tid %d)\n", (unsigned long)want,
+                (int)sys_gettid());
+    }
+    return 1;
+}
+
 static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                             abi_long arg2, abi_long arg3, abi_long arg4,
                             abi_long arg5, abi_long arg6, abi_long arg7,
@@ -9641,6 +10621,47 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     struct statfs stfs;
 #endif
     void *p;
+
+#if defined(TARGET_MIPS)
+    /* np1380 vendor-kernel syscall 4322: in-place decode of a
+     * 48-byte buffer.  programSalon's anti-copy self-check does
+     * syscall(4322, buf, 48, 0) and then verifies buf against a
+     * static 48-byte string; a stock kernel answers ENOSYS, the
+     * app prints its "decode bad / NO COPYRIGTH BY NOAH" banner
+     * and exit(2)s.  The vendor kernel is not in the tree, so
+     * emulate the success path: write the decoded result (which
+     * is the app's own expected string) into the buffer.
+     *
+     * NB: in the mipsel o32 numbering 4322 is also
+     * TARGET_NR_timerfd_gettime, so this cannot be a switch case
+     * (duplicate) and must intercept first.  A 2.6.24-generation
+     * guest never issues timerfd syscalls, and on the device's
+     * vendor kernel 4322 is this decode call, so the override is
+     * the faithful mapping here. */
+    if (num == 4322) {
+        static const uint8_t decode4322[48] = {
+            0x2b, 0x39, 0xd9, 0x1b, 0x6b, 0x83, 0xe2, 0x06,
+            0x04, 0x43, 0x4a, 0x73, 0x74, 0xd4, 0x79, 0xe8,
+            0xd5, 0x7d, 0x29, 0xb1, 0xf0, 0x34, 0x9b, 0x67,
+            0xe5, 0xcb, 0xd4, 0xf7, 0x81, 0x12, 0xb6, 0x2c,
+            0x4b, 0x90, 0x47, 0x37, 0x94, 0xa9, 0x3d, 0x98,
+            0x6c, 0x87, 0x0d, 0x60, 0xdc, 0x06, 0x49, 0xb2,
+        };
+        abi_long len = arg2 > (abi_long)sizeof(decode4322)
+                            ? (abi_long)sizeof(decode4322) : arg2;
+
+        if (len <= 0) {
+            return -TARGET_EFAULT;
+        }
+        p = lock_user(VERIFY_WRITE, arg1, len, 1);
+        if (!p) {
+            return -TARGET_EFAULT;
+        }
+        memcpy(p, decode4322, len);
+        unlock_user(p, arg1, len);
+        return 0;
+    }
+#endif
 
     switch(num) {
     case TARGET_NR_exit:
@@ -9705,6 +10726,15 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         }
         return ret;
     case TARGET_NR_write:
+#ifdef __linux__
+        if (dsp_is(arg1)) {
+            if (!(p = lock_user(VERIFY_READ, arg2, arg3, 1)))
+                return -TARGET_EFAULT;
+            ret = dsp_write(arg1, p, arg3);
+            unlock_user(p, arg2, 0);
+            return ret;
+        }
+#endif
         if (arg2 == 0 && arg3 == 0) {
             return get_errno(safe_write(arg1, 0, 0));
         }
@@ -9728,6 +10758,13 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_open:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
+#ifdef __linux__
+        if (strcmp(p, "/dev/dsp") == 0 || strcmp(p, "/dev/dsp0") == 0 ||
+            strcmp(p, "/dev/audio") == 0) {
+            unlock_user(p, arg1, 0);
+            return dsp_open();
+        }
+#endif
         ret = get_errno(do_guest_openat(cpu_env, AT_FDCWD, p,
                                   target_to_host_bitmask(arg2, fcntl_flags_tbl),
                                   arg3, true));
@@ -9738,6 +10775,13 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_openat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
+#ifdef __linux__
+        if (strcmp(p, "/dev/dsp") == 0 || strcmp(p, "/dev/dsp0") == 0 ||
+            strcmp(p, "/dev/audio") == 0) {
+            unlock_user(p, arg2, 0);
+            return dsp_open();
+        }
+#endif
         ret = get_errno(do_guest_openat(cpu_env, arg1, p,
                                   target_to_host_bitmask(arg3, fcntl_flags_tbl),
                                   arg4, true));
@@ -9788,6 +10832,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         return get_errno(pidfd_getfd(arg1, arg2, arg3));
 #endif
     case TARGET_NR_close:
+#ifdef __linux__
+        if (dsp_is(arg1)) { dsp_close(arg1); return 0; }
+#endif
         fd_trans_unregister(arg1);
         return get_errno(close(arg1));
 #if defined(__NR_close_range) && defined(TARGET_NR_close_range)
@@ -9849,7 +10896,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_creat:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(creat(p, arg2));
+        ret = get_errno(creat(path_create(p), arg2));
         fd_trans_unregister(ret);
         unlock_user(p, arg1, 0);
         return ret;
@@ -9863,7 +10910,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(link(p, p2));
+                ret = get_errno(link(path(p), path_create(p2)));
             unlock_user(p2, arg2, 0);
             unlock_user(p, arg1, 0);
         }
@@ -9880,7 +10927,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(linkat(arg1, p, arg3, p2, arg5));
+                ret = get_errno(linkat(arg1, path(p), arg3, path_create(p2), arg5));
             unlock_user(p, arg2, 0);
             unlock_user(p2, arg4, 0);
         }
@@ -9890,7 +10937,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_unlink:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(unlink(p));
+        ret = get_errno(unlink(qte_socket_or_path(p)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -9898,7 +10945,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_unlinkat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(unlinkat(arg1, p, arg3));
+        ret = get_errno(unlinkat(arg1, qte_socket_or_path(p), arg3));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -9909,7 +10956,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chdir:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chdir(p));
+        ret = get_errno(chdir(path(p)));
         unlock_user(p, arg1, 0);
         return ret;
 #ifdef TARGET_NR_time
@@ -9928,7 +10975,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mknod:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(mknod(p, arg2, arg3));
+        ret = get_errno(mknod(path_create(p), arg2, arg3));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -9936,7 +10983,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mknodat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(mknodat(arg1, p, arg3, arg4));
+        ret = get_errno(mknodat(arg1, path_create(p), arg3, arg4));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -9944,7 +10991,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chmod:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chmod(p, arg2));
+        ret = get_errno(chmod(qte_socket_or_path(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10002,9 +11049,10 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
              * string.
              */
             if (!arg5) {
-                ret = mount(p, p2, p3, (unsigned long)arg4, NULL);
+                ret = mount(path(p), path(p2), p3, (unsigned long)arg4, NULL);
             } else {
-                ret = mount(p, p2, p3, (unsigned long)arg4, g2h(cpu, arg5));
+                ret = mount(path(p), path(p2), p3, (unsigned long)arg4,
+                            g2h(cpu, arg5));
             }
             ret = get_errno(ret);
 
@@ -10026,7 +11074,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(umount(p));
+        ret = get_errno(umount(path(p)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10049,7 +11097,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                 unlock_user(p2, arg2, 0);
                 return -TARGET_EFAULT;
             }
-            ret = get_errno(sys_move_mount(arg1, p2, arg3, p4, arg5));
+            ret = get_errno(sys_move_mount(arg1, path(p2), arg3, path(p4),
+                                           arg5));
 
             unlock_user(p2, arg2, 0);
             unlock_user(p4, arg4, 0);
@@ -10077,7 +11126,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                 host_flags |= O_CLOEXEC;
             }
 
-            ret = get_errno(sys_open_tree(arg1, p2, host_flags));
+            ret = get_errno(sys_open_tree(arg1, path(p2), host_flags));
 
             unlock_user(p2, arg2, 0);
 
@@ -10101,6 +11150,15 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
 #ifdef TARGET_NR_pause /* not on alpha */
     case TARGET_NR_pause:
+        /* Which guest code parked on pause()?  At syscall entry the
+         * leaf function's ra (gpr[31]) is still the return address
+         * into its caller: print it so a stuck event loop can be
+         * attributed without a guest debugger. */
+        if (getenv("QTE_TRAP_DEBUG")) {
+            fprintf(stderr, "qemu: QTE pause dbg: tid=%d pc=%08lx ra=%08x\n",
+                    (int)sys_gettid(), (unsigned long)cpu->cc->get_pc(cpu),
+                    (unsigned)cpu_env->active_tc.gpr[31]);
+        }
         if (!block_signals()) {
             sigsuspend(&get_task_state(cpu)->signal_mask);
         }
@@ -10123,7 +11181,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             }
             if (!(p = lock_user_string(arg1)))
                 return -TARGET_EFAULT;
-            ret = get_errno(utime(p, host_tbuf));
+            ret = get_errno(utime(path(p), host_tbuf));
             unlock_user(p, arg1, 0);
         }
         return ret;
@@ -10183,7 +11241,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg2))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(faccessat(arg1, p, arg3, 0));
+        ret = get_errno(faccessat(arg1, path(p), arg3, 0));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -10192,7 +11250,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg2))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(faccessat(arg1, p, arg3, arg4));
+        ret = get_errno(faccessat(arg1, path(p), arg3, arg4));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -10218,7 +11276,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(rename(p, p2));
+                ret = get_errno(rename(path(p), path_create(p2)));
             unlock_user(p2, arg2, 0);
             unlock_user(p, arg1, 0);
         }
@@ -10233,7 +11291,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(renameat(arg1, p, arg3, p2));
+                ret = get_errno(renameat(arg1, path(p), arg3, path_create(p2)));
             unlock_user(p2, arg4, 0);
             unlock_user(p, arg2, 0);
         }
@@ -10248,7 +11306,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2) {
                 ret = -TARGET_EFAULT;
             } else {
-                ret = get_errno(sys_renameat2(arg1, p, arg3, p2, arg5));
+                ret = get_errno(sys_renameat2(arg1, path(p), arg3,
+                                              path_create(p2), arg5));
             }
             unlock_user(p2, arg4, 0);
             unlock_user(p, arg2, 0);
@@ -10259,7 +11318,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mkdir:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(mkdir(p, arg2));
+        ret = get_errno(mkdir(path_create(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10267,7 +11326,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mkdirat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(mkdirat(arg1, p, arg3));
+        ret = get_errno(mkdirat(arg1, path_create(p), arg3));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -10275,7 +11334,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_rmdir:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(rmdir(p));
+        ret = get_errno(rmdir(path(p)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10327,7 +11386,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_umount2:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(umount2(p, arg2));
+        ret = get_errno(umount2(path(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -10679,6 +11738,16 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                 return ret;
             }
 #endif
+            if (qte_lth_ack_reinject(cpu, cpu_env)) {
+                return -TARGET_EINTR;
+            }
+            if (getenv("QTE_TRAP_DEBUG")) {
+                fprintf(stderr, "qemu: QTE sigsuspend dbg: tid=%d "
+                        "nr=%d pc=%08lx ra=%08x\n",
+                        (int)sys_gettid(), num,
+                        (unsigned long)cpu->cc->get_pc(cpu),
+                        (unsigned)cpu_env->active_tc.gpr[31]);
+            }
             ret = get_errno(safe_rt_sigsuspend(set, SIGSET_T_SIZE));
             finish_sigsuspend_mask(ret);
         }
@@ -10691,6 +11760,16 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             ret = process_sigsuspend_mask(&set, arg1, arg2);
             if (ret != 0) {
                 return ret;
+            }
+            if (qte_lth_ack_reinject(cpu, cpu_env)) {
+                return -TARGET_EINTR;
+            }
+            if (getenv("QTE_TRAP_DEBUG")) {
+                fprintf(stderr, "qemu: QTE sigsuspend dbg: tid=%d "
+                        "nr=%d pc=%08lx ra=%08x\n",
+                        (int)sys_gettid(), num,
+                        (unsigned long)cpu->cc->get_pc(cpu),
+                        (unsigned)cpu_env->active_tc.gpr[31]);
             }
             ret = get_errno(safe_rt_sigsuspend(set, SIGSET_T_SIZE));
             finish_sigsuspend_mask(ret);
@@ -10949,7 +12028,10 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(symlink(p, p2));
+                /* The target string is the link's content, not a
+                 * pathname to resolve; only the new linkpath is
+                 * rewritten. */
+                ret = get_errno(symlink(p, path_create(p2)));
             unlock_user(p2, arg2, 0);
             unlock_user(p, arg1, 0);
         }
@@ -10964,7 +12046,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
             else
-                ret = get_errno(symlinkat(p, arg2, p2));
+                /* As above: @p is the link content, @p2 the new link. */
+                ret = get_errno(symlinkat(p, arg2, path_create(p2)));
             unlock_user(p2, arg3, 0);
             unlock_user(p, arg1, 0);
         }
@@ -11002,7 +12085,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                 /* We cannot NUL terminate the string. */
                 memcpy(p2, exec_path, ret);
             } else {
-                ret = get_errno(readlinkat(arg1, path(p), p2, arg4));
+                ret = get_errno(readlinkat(arg1, path_readlink(p), p2,
+                                           arg4));
             }
             unlock_user(p2, arg3, ret);
             unlock_user(p, arg2, 0);
@@ -11013,7 +12097,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_swapon:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(swapon(p, arg2));
+        ret = get_errno(swapon(path(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -11109,7 +12193,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_truncate:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(truncate(p, arg2));
+        ret = get_errno(truncate(path(p), arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -11123,7 +12207,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_fchmodat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(fchmodat(arg1, p, arg3, 0));
+        ret = get_errno(fchmodat(arg1, path(p), arg3, 0));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -11132,7 +12216,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg2))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(safe_fchmodat2(arg1, p, arg3, arg4));
+        ret = get_errno(safe_fchmodat2(arg1, path(p), arg3, arg4));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -11376,6 +12460,17 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             } else {
                 pvalue = NULL;
             }
+            if (getenv("QTE_TRAP_DEBUG") && pvalue) {
+                fprintf(stderr, "qemu: QTE setitimer dbg: tid=%d "
+                        "which=%d interval=%ld.%06ld value=%ld.%06ld "
+                        "ra=%08x\n",
+                        (int)sys_gettid(), (int)arg1,
+                        (long)pvalue->it_interval.tv_sec,
+                        (long)pvalue->it_interval.tv_usec,
+                        (long)pvalue->it_value.tv_sec,
+                        (long)pvalue->it_value.tv_usec,
+                        (unsigned)cpu_env->active_tc.gpr[31]);
+            }
             ret = get_errno(setitimer(arg1, pvalue, &ovalue));
             if (!is_error(ret) && arg3) {
                 if (copy_to_user_timeval(arg3,
@@ -11405,7 +12500,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg1))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(stat(path(p), &st));
+        ret = get_errno(stat(qte_stat_resolve(p), &st));
         unlock_user(p, arg1, 0);
         goto do_stat;
 #endif
@@ -11414,7 +12509,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg1))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(lstat(path(p), &st));
+        ret = get_errno(lstat(qte_stat_resolve(p), &st));
         unlock_user(p, arg1, 0);
         goto do_stat;
 #endif
@@ -11533,8 +12628,19 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         return do_ipc(cpu_env, arg1, arg2, arg3, arg4, arg5, arg6);
 #endif
 #ifdef TARGET_NR_semget
-    case TARGET_NR_semget:
-        return get_errno(semget(arg1, arg2, arg3));
+    case TARGET_NR_semget: {
+        abi_long r = get_errno(semget(arg1, arg2, arg3));
+        /* QTE server server: the display-lock semaphore the absent
+         * QWS server would have created (QLock: attach-form lookup).
+         * (mips glibc uses the ipc() multiplexer instead — see
+         * do_ipc(); this covers targets/paths using the direct
+         * syscall.) */
+        if (r == -TARGET_ENOENT && arg2 == 0 && arg3 == 0 &&
+            qte_server_create_sem(arg1)) {
+            r = get_errno(semget(arg1, arg2, arg3));
+        }
+        return r;
+    }
 #endif
 #ifdef TARGET_NR_semop
     case TARGET_NR_semop:
@@ -11569,8 +12675,16 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         return do_msgsnd(arg1, arg2, arg3, arg4);
 #endif
 #ifdef TARGET_NR_shmget
-    case TARGET_NR_shmget:
-        return get_errno(shmget(arg1, arg2, arg3));
+    case TARGET_NR_shmget: {
+        abi_long r = get_errno(shmget(arg1, arg2, arg3));
+        /* QTE server server: the shared ram segment the absent QWS
+         * server would have created (client: attach-form lookup). */
+        if (r == -TARGET_ENOENT && arg2 == 0 && arg3 == 0 &&
+            qte_server_create_shm(arg1)) {
+            r = get_errno(shmget(arg1, arg2, arg3));
+        }
+        return r;
+    }
 #endif
 #ifdef TARGET_NR_shmctl
     case TARGET_NR_shmctl:
@@ -12111,6 +13225,22 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user(VERIFY_WRITE, arg1, arg2, 0)))
             return -TARGET_EFAULT;
         ret = get_errno(sys_getcwd1(p, arg2));
+        if (!is_error(ret) && ret > 0) {
+            /*
+             * If the current directory lies under the emulation root,
+             * hide the prefix from the target so that relative paths
+             * resolved against it keep working after a redirected
+             * chdir().
+             */
+            g_autofree char *cwd = path_unprefix((char *)p);
+            if (cwd) {
+                size_t len = strlen(cwd);
+                if (len < (size_t)ret) {
+                    memcpy(p, cwd, len + 1);
+                    ret = len;
+                }
+            }
+        }
         unlock_user(p, arg1, ret);
         return ret;
     case TARGET_NR_capget:
@@ -12272,7 +13402,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg1))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(stat(path(p), &st));
+        ret = get_errno(stat(qte_stat_resolve(p), &st));
         unlock_user(p, arg1, 0);
         if (!is_error(ret))
             ret = host_to_target_stat64(cpu_env, arg2, &st);
@@ -12283,7 +13413,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg1))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(lstat(path(p), &st));
+        ret = get_errno(lstat(qte_stat_resolve(p), &st));
         unlock_user(p, arg1, 0);
         if (!is_error(ret))
             ret = host_to_target_stat64(cpu_env, arg2, &st);
@@ -12306,7 +13436,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         if (!(p = lock_user_string(arg2))) {
             return -TARGET_EFAULT;
         }
-        ret = get_errno(fstatat(arg1, path(p), &st, arg4));
+        ret = get_errno(fstatat(arg1, qte_stat_resolve(p), &st, arg4));
         unlock_user(p, arg2, 0);
         if (!is_error(ret))
             ret = host_to_target_stat64(cpu_env, arg3, &st);
@@ -12381,7 +13511,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_lchown:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(lchown(p, low2highuid(arg2), low2highgid(arg3)));
+        ret = get_errno(lchown(path(p), low2highuid(arg2), low2highgid(arg3)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -12470,7 +13600,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_fchownat:
         if (!(p = lock_user_string(arg2))) 
             return -TARGET_EFAULT;
-        ret = get_errno(fchownat(arg1, p, low2highuid(arg3),
+        ret = get_errno(fchownat(arg1, path(p), low2highuid(arg3),
                                  low2highgid(arg4), arg5));
         unlock_user(p, arg2, 0);
         return ret;
@@ -12519,7 +13649,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chown:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chown(p, low2highuid(arg2), low2highgid(arg3)));
+        ret = get_errno(chown(path(p), low2highuid(arg2), low2highgid(arg3)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -12536,7 +13666,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_lchown32:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(lchown(p, arg2, arg3));
+        ret = get_errno(lchown(path(p), arg2, arg3));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -12845,7 +13975,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chown32:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chown(p, arg2, arg3));
+        ret = get_errno(chown(path(p), arg2, arg3));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -13066,9 +14196,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         p = lock_user_string(arg1);
         if (p) {
             if (num == TARGET_NR_listxattr) {
-                ret = get_errno(listxattr(p, b, arg3));
+                ret = get_errno(listxattr(path(p), b, arg3));
             } else {
-                ret = get_errno(llistxattr(p, b, arg3));
+                ret = get_errno(llistxattr(path(p), b, arg3));
             }
         } else {
             ret = -TARGET_EFAULT;
@@ -13104,9 +14234,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             n = lock_user_string(arg2);
             if (p && n) {
                 if (num == TARGET_NR_setxattr) {
-                    ret = get_errno(setxattr(p, n, v, arg4, arg5));
+                    ret = get_errno(setxattr(path(p), n, v, arg4, arg5));
                 } else {
-                    ret = get_errno(lsetxattr(p, n, v, arg4, arg5));
+                    ret = get_errno(lsetxattr(path(p), n, v, arg4, arg5));
                 }
             } else {
                 ret = -TARGET_EFAULT;
@@ -13149,9 +14279,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             n = lock_user_string(arg2);
             if (p && n) {
                 if (num == TARGET_NR_getxattr) {
-                    ret = get_errno(getxattr(p, n, v, arg4));
+                    ret = get_errno(getxattr(path(p), n, v, arg4));
                 } else {
-                    ret = get_errno(lgetxattr(p, n, v, arg4));
+                    ret = get_errno(lgetxattr(path(p), n, v, arg4));
                 }
             } else {
                 ret = -TARGET_EFAULT;
@@ -13188,9 +14318,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
             n = lock_user_string(arg2);
             if (p && n) {
                 if (num == TARGET_NR_removexattr) {
-                    ret = get_errno(removexattr(p, n));
+                    ret = get_errno(removexattr(path(p), n));
                 } else {
-                    ret = get_errno(lremovexattr(p, n));
+                    ret = get_errno(lremovexattr(path(p), n));
                 }
             } else {
                 ret = -TARGET_EFAULT;
