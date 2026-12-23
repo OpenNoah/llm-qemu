@@ -7242,6 +7242,13 @@ typedef struct {
     sigset_t sigmask;
 } new_thread_info;
 
+/*
+ * LinuxThreads (before NPTL): each thread is a process of its own that shares
+ * memory, files and signal handlers.  It is run as a thread here; the guest
+ * uses its tid as a pid.
+ */
+static bool linuxthreads;
+
 static void *clone_func(void *arg)
 {
     new_thread_info *info = arg;
@@ -7520,6 +7527,11 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
         new_thread_info info;
         pthread_attr_t attr;
 
+        if ((flags & CLONE_THREAD_FLAGS) == (CLONE_VM | CLONE_FS |
+                                             CLONE_FILES | CLONE_SIGHAND)) {
+            linuxthreads = true;
+            flags |= CLONE_THREAD | CLONE_SYSVSEM;
+        }
         if (((flags & CLONE_THREAD_FLAGS) != CLONE_THREAD_FLAGS) ||
             (flags & CLONE_INVALID_THREAD_FLAGS)) {
             return -TARGET_EINVAL;
@@ -10664,7 +10676,17 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
 
     switch(num) {
+#ifdef __NR_exit_group
+        /* A thread of LinuxThreads: its group is only itself. */
+    case TARGET_NR_exit_group:
+        if (!linuxthreads || sys_gettid() == getpid()) {
+            preexit_cleanup(cpu_env, arg1);
+            return get_errno(exit_group(arg1));
+        }
+        goto thread_exit;
+#endif
     case TARGET_NR_exit:
+    thread_exit: __attribute__((unused));
         /* In old applications this may be used to implement _exit(2).
            However in threaded applications it is used for thread termination,
            and _exit_group is used for application termination.
@@ -10676,7 +10698,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 
         pthread_mutex_lock(&clone_lock);
 
-        if (CPU_NEXT(first_cpu)) {
+        if (CPU_NEXT(first_cpu) &&
+            !(linuxthreads && sys_gettid() == getpid())) {
             TaskState *ts = get_task_state(cpu);
 
             if (ts->child_tidptr) {
@@ -11007,7 +11030,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 #endif
 #ifdef TARGET_NR_getpid
     case TARGET_NR_getpid:
-        return get_errno(getpid());
+        return get_errno(linuxthreads ? sys_gettid() : getpid());
 #endif
     case TARGET_NR_mount:
         {
@@ -11266,6 +11289,13 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         return get_errno(syncfs(arg1));
 #endif
     case TARGET_NR_kill:
+        if (linuxthreads && (pid_t)arg1 > 0) {
+            ret = get_errno(safe_tgkill(getpid(), arg1,
+                                        target_to_host_signal(arg2)));
+            if (ret != -TARGET_ESRCH) {
+                return ret;
+            }
+        }
         return get_errno(safe_kill(arg1, target_to_host_signal(arg2)));
 #ifdef TARGET_NR_rename
     case TARGET_NR_rename:
@@ -12717,12 +12747,6 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
         ret = get_errno(do_fork(cpu_env, arg1, arg2, arg3, arg5, arg4));
 #endif
         return ret;
-#ifdef __NR_exit_group
-        /* new thread calls */
-    case TARGET_NR_exit_group:
-        preexit_cleanup(cpu_env, arg1);
-        return get_errno(exit_group(arg1));
-#endif
     case TARGET_NR_setdomainname:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
