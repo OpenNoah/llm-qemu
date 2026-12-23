@@ -350,6 +350,28 @@ void qt_layout_default(QtLayoutDesc *out)
 
 namespace {
 
+/*
+ * Stretch factor of the screen and of every nested layout that holds it.
+ * It outweighs the description's own stretches, so the guest image gets
+ * all of the surplus while it can grow. Pinned to a scale factor it is at
+ * its maximum size already, and the stretches share the surplus by their
+ * own factors.
+ */
+constexpr int kScreenStretch = 10000;
+
+bool has_screen(const QtLayoutNode &n)
+{
+    if (n.type == QtLayoutNode::SCREEN) {
+        return true;
+    }
+    for (const QtLayoutNode &c : n.children) {
+        if (has_screen(c)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct Builder {
     const QtLayoutDesc &desc;
     QWidget *parent;
@@ -412,6 +434,14 @@ struct Builder {
                     g->addLayout(layout(c), c.row, c.col, c.rowspan,
                                  c.colspan);
                 }
+                if (has_screen(c)) {
+                    for (int i = 0; i < c.rowspan; i++) {
+                        g->setRowStretch(c.row + i, kScreenStretch);
+                    }
+                    for (int i = 0; i < c.colspan; i++) {
+                        g->setColumnStretch(c.col + i, kScreenStretch);
+                    }
+                }
             }
             return g;
         }
@@ -434,14 +464,14 @@ struct Builder {
                 break;
             case QtLayoutNode::SCREEN:
                 /* the guest image takes any surplus first */
-                b->addWidget(screen, 1);
+                b->addWidget(screen, kScreenStretch);
                 break;
             case QtLayoutNode::KEY:
             case QtLayoutNode::DPAD:
                 b->addWidget(leaf(c, desc.key_size), 0, Qt::AlignCenter);
                 break;
             default:
-                b->addLayout(layout(c));
+                b->addLayout(layout(c), has_screen(c) ? kScreenStretch : 0);
                 break;
             }
         }
