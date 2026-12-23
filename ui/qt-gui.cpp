@@ -2,9 +2,9 @@
  * QEMU Qt display driver (Qt side)
  *
  * See qt-bridge.h for the C/C++ split. This file implements:
- *  - the GUI app: a QApplication created on the QEMU main thread and
- *    pumped from the main loop (doc/qt-display.md, "Design"), so the
- *    window and its input run alongside the guest;
+ *  - the GUI app: a QApplication and its event loop on the initial
+ *    thread, while QEMU's main loop runs in a thread of its own (see
+ *    "Threads" in qt-bridge.h);
  *  - one window per guest display head (QtDisplayWindow): window
  *    lifecycle, exit key and event routing. The window is a VBox of
  *    a QEMU-management row (1x/2x/3x/4x guest screen size, Key Map,
@@ -74,6 +74,7 @@
 #include <QImage>
 #include <QLabel>
 #include <QMap>
+#include <QMetaObject>
 #include <QObject>
 #include <QPainter>
 #include <QPixmap>
@@ -775,6 +776,7 @@ bool QtGuiController::event(QEvent *e)
         delete windows.take(ev->idx);
         break;
     case QT_GUI_EVENT_UPDATE:
+        qt_bridge_update_taken(ev->idx);
         if (QtDisplayWindow *win = windows.value(ev->idx)) {
             win->updateRegion(ev->w, ev->h, ev->x, ev->y);
         }
@@ -820,17 +822,12 @@ QtDisplayWindow *QtGuiController::window_for(int idx, int w, int h)
 /* GUI thread                                                          */
 
 /*
- * The QApplication is created on the QEMU main-loop thread and its events
- * are pumped from the main loop (see qt_bridge_pump()), instead of running
- * a blocking exec() on a second thread.
- *
- * This Qt build dispatches events through GLib (QPAEventDispatcherGlib),
- * and in this environment every thread sees the same default GMainContext
- * (g_main_context_default() is not per-thread here). Running Qt's event
- * loop on a second thread would therefore drive that context concurrently
- * with QEMU's own main-loop GLib dispatch, corrupting the shared source
- * list. Keeping Qt on the main thread makes all GLib access single-threaded
- * (the same arrangement as QEMU's GTK backend).
+ * Qt and GLib: on Linux, Qt can dispatch through GLib, and its main thread
+ * then uses GLib's default main context. That context belongs to QEMU's
+ * main loop, which runs in another thread; Qt would dispatch QEMU's event
+ * sources without the BQL, and QEMU would dispatch Qt's. So Qt has to use
+ * its own poll() based dispatcher (QT_NO_GLIB), and must not load the GTK
+ * platform theme, whose GTK event sources also attach to that context.
  */
 bool qt_bridge_gui_start(const char *layout, char **err)
 {
@@ -870,7 +867,13 @@ bool qt_bridge_gui_start(const char *layout, char **err)
     static const char app_name[] = "qemu-system";
     static int argc = 1;
     static char *argv[] = { (char *)app_name, nullptr };
+#ifndef _WIN32
+    qputenv("QT_NO_GLIB", "1");
+    QApplication::setDesktopSettingsAware(false);
+#endif
     qt_app = new QApplication(argc, argv);
+    /* the guest's shutdown ends the program, not a closed window */
+    qt_app->setQuitOnLastWindowClosed(false);
 
     /*
      * The initial scale factor follows the screen's HiDPI ratio:
@@ -892,24 +895,39 @@ bool qt_bridge_gui_start(const char *layout, char **err)
     return true;
 }
 
-/*
- * Pump pending Qt events. Called from the QEMU main loop (with the BQL
- * held) after each poll, so the display repaints and input handlers run
- * on the main thread.
- */
-void qt_bridge_pump(void)
-{
-    if (qt_app) {
-        qt_app->processEvents();
-    }
-}
+static bool qt_finished;    /* GUI thread only */
 
-void qt_bridge_gui_stop(void)
+int qt_bridge_gui_run(void)
 {
+    int status = qt_app->exec();
+
+    while (!qt_finished) {
+        /*
+         * Something else asked the application to quit (e.g. the end of
+         * the desktop session): shut the guest down first.
+         */
+        qt_bridge_shutdown();
+        status = qt_app->exec();
+    }
+
+    /*
+     * Here rather than from atexit(): by then this thread's thread-local
+     * data is gone, and Qt crashes on it.
+     */
     delete qt_controller;
     qt_controller = nullptr;
     delete qt_app;
     qt_app = nullptr;
+    return status;
+}
+
+void qt_bridge_gui_quit(int status)
+{
+    /* queued: runs in exec(), even if that has yet to start */
+    QMetaObject::invokeMethod(qt_controller, [status]() {
+        qt_finished = true;
+        QCoreApplication::exit(status);
+    }, Qt::QueuedConnection);
 }
 
 void qt_bridge_post_event(void *ev)
@@ -919,8 +937,8 @@ void qt_bridge_post_event(void *ev)
     /*
      * Ownership of the event passes to Qt's event dispatcher (Qt
      * deletes it after the receiver's QObject::event() has run).
-     * Everything runs on the main thread, so a plain pointer check is
-     * enough; the event is picked up by the next qt_bridge_pump().
+     * postEvent() is thread-safe, and the controller only goes away
+     * once the main loop thread has finished.
      */
     if (qt_controller) {
         QCoreApplication::postEvent(qt_controller, qev);

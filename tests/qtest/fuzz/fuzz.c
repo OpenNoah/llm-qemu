@@ -43,6 +43,7 @@ static FuzzTarget *fuzz_target;
 static QTestState *fuzz_qts;
 
 int (*qemu_main)(void);
+void (*qemu_main_exit)(int status);
 
 
 void flush_events(QTestState *s)

@@ -7,15 +7,23 @@
  *    callbacks (run on the QEMU main-loop thread), the per-console
  *    framebuffer, the input and the backend registration.
  *
- *  - ui/qt-gui.cpp    the Qt side: the QApplication (created on the QEMU
- *    main thread and pumped from the main loop, see qt_bridge_pump),
- *    the window(s): lifecycle, exit button, event routing.
+ *  - ui/qt-gui.cpp    the Qt side: the QApplication and its event loop
+ *    on the initial thread, the window(s): lifecycle, exit button, event
+ *    routing.
  *
  *  - ui/qt-guest-frame.{h,cpp}
  *                     the QtGuestFrame child widget that draws the
  *    guest's framebuffer and owns all guest input (keyboard, pointer,
  *    wheel) (kept out of qt-gui.cpp so the main window code stays
  *    clean).
+ *
+ * Threads: Qt owns the initial thread (the "GUI thread") and QEMU's main
+ * loop runs in a thread of its own (qemu_main, see qemu-main.h), so
+ * neither stalls the other. That matters most on Windows, where dragging
+ * or resizing a window, or holding a title bar button, keeps the thread
+ * that owns it in a nested message loop for as long as it lasts. Display
+ * updates cross over as posted Qt events, input as a queue drained by the
+ * main loop. The GUI thread never takes the BQL.
  *
  * QEMU's public headers are C23 and cannot be included from C++
  * (qom/object.h uses "class" and "typename" as identifiers), so all
@@ -66,22 +74,21 @@ enum {
 };
 
 /*
- * Qt application (implemented in qt-gui.cpp; created and destroyed from
- * the QEMU main thread).
+ * Qt application (implemented in qt-gui.cpp). Created during QEMU's
+ * startup, on the initial thread.
  */
 bool qt_bridge_gui_start(const char *layout, char **err);
 
 /*
- * Pump pending Qt events. Called from the QEMU main loop after each poll
- * (with the BQL held), so the display repaints and input handlers run on
- * the main thread.
+ * Run the Qt event loop on the GUI thread until qt_bridge_gui_quit(), then
+ * tear the Qt application down. Returns the status given there.
  */
-void qt_bridge_pump(void);
+int qt_bridge_gui_run(void);
 
 /*
- * Tear the Qt application down. Safe to call more than once.
+ * End qt_bridge_gui_run(). Thread-safe; works before it is entered, too.
  */
-void qt_bridge_gui_stop(void);
+void qt_bridge_gui_quit(int status);
 
 /*
  * Guest name for the window title (e.g. "noah_np1501"). Empty unless
@@ -109,8 +116,8 @@ void *qt_bridge_event_new(int type, int idx, int w, int h, int x, int y,
                           const void *data, size_t data_len);
 
 /*
- * Post @ev to the Qt event loop (or delete it if the GUI thread is not
- * running any more). Thread-safe.
+ * Post @ev to the Qt event loop (or delete it if there is no Qt
+ * application). Thread-safe.
  */
 void qt_bridge_post_event(void *ev);
 
@@ -124,9 +131,15 @@ bool qt_bridge_fb_get(int idx, uint32_t *w, uint32_t *h,
 void qt_bridge_fb_unlock(int idx);
 
 /*
- * Input (implemented in qt-display.c). These run on the QEMU main thread
- * (invoked from the Qt event pump), which already holds the QEMU global
- * lock, so they queue events and flush them directly.
+ * The GUI thread handles a QT_GUI_EVENT_UPDATE: call before scheduling the
+ * repaint. Until then, further updates do not post another event, so they
+ * cannot pile up while the GUI thread is busy.
+ */
+void qt_bridge_update_taken(int idx);
+
+/*
+ * Input (implemented in qt-display.c). Thread-safe and never blocking on
+ * the guest: the events are queued, in order, for QEMU's main loop.
  */
 
 /*

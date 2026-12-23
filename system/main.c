@@ -25,6 +25,7 @@
 #include "qemu/osdep.h"
 #include "qemu-main.h"
 #include "qemu/main-loop.h"
+#include "qemu/rcu.h"
 #include "system/replay.h"
 #include "system/system.h"
 
@@ -41,7 +42,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
-static void *qemu_default_main(void *opaque)
+static int qemu_run_main_loop(void)
 {
     int status;
 
@@ -52,10 +53,28 @@ static void *qemu_default_main(void *opaque)
     bql_unlock();
     replay_mutex_unlock();
 
-    exit(status);
+    return status;
 }
 
 int (*qemu_main)(void);
+void (*qemu_main_exit)(int status);
+
+/* the main loop in a thread of its own, while qemu_main runs the UI */
+static void *qemu_main_loop_thread(void *opaque)
+{
+    int status;
+
+    /* only the initial thread is registered automatically */
+    rcu_register_thread();
+    status = qemu_run_main_loop();
+
+    if (!qemu_main_exit) {
+        exit(status);
+    }
+    rcu_unregister_thread();
+    qemu_main_exit(status);
+    return NULL;
+}
 
 #ifdef CONFIG_DARWIN
 static int os_darwin_cfrunloop_main(void)
@@ -76,10 +95,10 @@ int main(int argc, char **argv)
      * complete. Replay_mutex lock is acquired on initialization, because it
      * must be held when configuring icount_mode.
      *
-     * On MacOS, qemu main event loop runs in a background thread, as main
-     * thread must be reserved for UI. Thus, we need to transfer lock ownership,
-     * and the simplest way to do that is to release them, and reacquire them
-     * from qemu_default_main.
+     * On MacOS and with the Qt display, qemu main event loop runs in a
+     * background thread, as main thread must be reserved for UI. Thus, we
+     * need to transfer lock ownership, and the simplest way to do that is to
+     * release them, and reacquire them from qemu_run_main_loop.
      */
     bql_unlock();
     replay_mutex_unlock();
@@ -87,10 +106,9 @@ int main(int argc, char **argv)
     if (qemu_main) {
         QemuThread main_loop_thread;
         qemu_thread_create(&main_loop_thread, "qemu_main",
-                           qemu_default_main, NULL, QEMU_THREAD_DETACHED);
+                           qemu_main_loop_thread, NULL, QEMU_THREAD_DETACHED);
         return qemu_main();
     } else {
-        qemu_default_main(NULL);
-        g_assert_not_reached();
+        exit(qemu_run_main_loop());
     }
 }

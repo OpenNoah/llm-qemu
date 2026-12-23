@@ -5,8 +5,8 @@
  *  - the DisplayChangeListener callbacks (run on the QEMU main-loop
  *    thread): pixel updates are memcpy'd into a lock-protected
  *    framebuffer, then Qt events are posted to the GUI thread;
- *  - the input bridge functions (called from the GUI thread, which
- *    takes the QEMU global lock and wakes the main loop);
+ *  - the input bridge functions (called from the GUI thread), which
+ *    queue the events for the main loop, and their delivery there;
  *  - the display-backend registration.
  *
  * Copyright (c) 2026 OpenNoah
@@ -34,10 +34,13 @@
 #include "qapi/error.h"
 #include "qapi/qapi-types-ui.h"
 #include "qapi/qapi-visit-sockets.h"
+#include "qemu-main.h"
+#include "qemu/atomic.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/queue.h"
 #include "qemu/sockets.h"
 #include "system/runstate.h"
 #include "system/runstate-action.h"
@@ -63,6 +66,9 @@ struct qt_console {
     int fb_w;
     int fb_h;
     bool have_fb;
+
+    /* a QT_GUI_EVENT_UPDATE is on its way (atomic) */
+    bool update_posted;
 };
 
 static struct qt_console *qt_consoles;
@@ -209,10 +215,12 @@ static void qt_dpy_gfx_update(DisplayChangeListener *dcl,
     qemu_mutex_unlock(&scon->lock);
 
     /*
-     * Forward the dirty region (guest coordinates) so the window
-     * repaints only what changed; the display backend's dpy_refresh
-     * coalescing still applies as usual.
+     * The window repaints as a whole, so one event covers all updates
+     * until the GUI thread gets to it.
      */
+    if (qatomic_xchg(&scon->update_posted, true)) {
+        return;
+    }
     ev = qt_bridge_event_new(QT_GUI_EVENT_UPDATE, scon->idx,
                              w, h, x, y, NULL, 0);
     qt_bridge_post_event(ev);
@@ -252,13 +260,53 @@ void qt_bridge_fb_unlock(int idx)
     qemu_mutex_unlock(&qt_consoles[idx].lock);
 }
 
+void qt_bridge_update_taken(int idx)
+{
+    /* full barrier: the repaint must see the pixels of a skipped update */
+    qatomic_xchg(&qt_consoles[idx].update_posted, false);
+}
+
 /* ------------------------------------------------------------------ */
-/* Bridge: input (called from the GUI thread, takes the BQL)           */
+/* Input queue: GUI thread -> main loop                                */
+
+typedef struct QtInput {
+    enum {
+        QT_INPUT_KEY,           /* host keyboard: code (Linux), down */
+        QT_INPUT_KEYPAD,        /* device keypad: code (Linux), down */
+        QT_INPUT_BUTTON,        /* code (InputButton), down, position */
+        QT_INPUT_MOVE,          /* position */
+        QT_INPUT_WHEEL,         /* code (InputButton), position */
+        QT_INPUT_SHUTDOWN,
+    } type;
+    int idx;
+    int code;
+    bool down;
+    bool have_pos;
+    int gx, gy;
+    int rel_x, rel_y;
+    QSIMPLEQ_ENTRY(QtInput) next;
+} QtInput;
+
+static QemuMutex qt_input_lock;
+static QSIMPLEQ_HEAD(, QtInput) qt_input_queue =
+    QSIMPLEQ_HEAD_INITIALIZER(qt_input_queue);
+static QEMUBH *qt_input_bh;
+
+static void qt_input_post(QtInput in)
+{
+    QtInput *n = g_memdup2(&in, sizeof(in));
+
+    qemu_mutex_lock(&qt_input_lock);
+    QSIMPLEQ_INSERT_TAIL(&qt_input_queue, n, next);
+    qemu_mutex_unlock(&qt_input_lock);
+    qemu_bh_schedule(qt_input_bh);
+}
+
+/* ------------------------------------------------------------------ */
+/* Bridge: input (any thread)                                          */
 
 void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
 {
-    struct qt_console *scon = &qt_consoles[idx];
-
     if (qcode < 0) {
         return;
     }
@@ -274,8 +322,10 @@ void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
     if (qcode >= (int)qemu_input_map_qcode_to_linux_len) {
         return;
     }
-    qkbd_state_key_event(scon->kbd,
-                         qemu_input_map_qcode_to_linux[qcode], down);
+    qt_input_post((QtInput) {
+        .type = QT_INPUT_KEY, .idx = idx, .down = down,
+        .code = qemu_input_map_qcode_to_linux[qcode],
+    });
 
     /*
      * The upstream tree this backend was ported from also injected
@@ -283,8 +333,8 @@ void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
      * that helper was removed upstream ("no longer used") with no
      * generic QKeyCode replacement, and this tree's machines expose
      * graphic consoles only, so the text-console path is dropped.
-     * qkbd_state_key_event() above is the live path: it feeds the
-     * console's input handlers (e.g. usb-kbd) like every other
+     * qkbd_state_key_event() (see qt_input_deliver()) is the live path: it
+     * feeds the console's input handlers (e.g. usb-kbd) like every other
      * frontend's keyboard. @ctrl is kept for signature stability.
      */
     (void)ctrl;
@@ -292,7 +342,6 @@ void qt_bridge_key(int idx, int qcode, bool down, bool ctrl)
 
 bool qt_bridge_key_atset1(int idx, unsigned scancode, bool down)
 {
-    struct qt_console *scon = &qt_consoles[idx];
     unsigned lnx;
 
     if (scancode >= qemu_input_map_atset1_to_linux_len) {
@@ -302,27 +351,63 @@ bool qt_bridge_key_atset1(int idx, unsigned scancode, bool down)
     if (!lnx) {
         return false;
     }
-    qkbd_state_key_event(scon->kbd, lnx, down);
+    qt_input_post((QtInput) {
+        .type = QT_INPUT_KEY, .idx = idx, .code = lnx, .down = down,
+    });
     return true;
 }
 
 void qt_bridge_keypad_key(int idx, int qcode, bool down)
 {
-    (void)idx;
     if (qcode < 0 || qcode >= (int)qemu_input_map_qcode_to_linux_len) {
         return;
     }
-    /*
-     * Sent with no console, so the event reaches an input handler not
-     * bound to one: the Noah machines bind their USB keyboard to the
-     * console and leave the device keypad unbound (noah_virt.c). Not
-     * through a QKbdState: it forwards only for a graphic console, and
-     * the keycaps always send press/release pairs anyway.
-     */
-    qemu_input_event_send_key_linux(NULL,
-                                    qemu_input_map_qcode_to_linux[qcode],
-                                    down);
+    qt_input_post((QtInput) {
+        .type = QT_INPUT_KEYPAD, .idx = idx, .down = down,
+        .code = qemu_input_map_qcode_to_linux[qcode],
+    });
 }
+
+void qt_bridge_button(int idx, int button, bool down,
+                      int gx, int gy, bool have_pos)
+{
+    if (button < 0) {
+        return;
+    }
+    qt_input_post((QtInput) {
+        .type = QT_INPUT_BUTTON, .idx = idx, .code = button, .down = down,
+        .gx = gx, .gy = gy, .have_pos = have_pos,
+    });
+}
+
+void qt_bridge_move(int idx, int gx, int gy, bool have_pos,
+                    int rel_x, int rel_y)
+{
+    qt_input_post((QtInput) {
+        .type = QT_INPUT_MOVE, .idx = idx,
+        .gx = gx, .gy = gy, .have_pos = have_pos,
+        .rel_x = rel_x, .rel_y = rel_y,
+    });
+}
+
+void qt_bridge_wheel(int idx, int button, int gx, int gy, bool have_pos)
+{
+    if (button < 0) {
+        return;
+    }
+    qt_input_post((QtInput) {
+        .type = QT_INPUT_WHEEL, .idx = idx, .code = button,
+        .gx = gx, .gy = gy, .have_pos = have_pos,
+    });
+}
+
+void qt_bridge_shutdown(void)
+{
+    qt_input_post((QtInput) { .type = QT_INPUT_SHUTDOWN });
+}
+
+/* ------------------------------------------------------------------ */
+/* Input delivery (main loop, BQL held)                                */
 
 /*
  * The guest's input device decides whether pointer events are absolute
@@ -364,34 +449,10 @@ static void qt_pointer_locked(struct qt_console *scon, int button,
     qemu_input_event_sync();
 }
 
-void qt_bridge_button(int idx, int button, bool down,
-                      int gx, int gy, bool have_pos)
+static void qt_wheel_locked(struct qt_console *scon, int button,
+                            int gx, int gy, bool have_pos)
 {
-    struct qt_console *scon = &qt_consoles[idx];
-
-    if (button < 0) {
-        return;
-    }
-    qt_pointer_locked(scon, button, down, true, gx, gy, have_pos, 0, 0);
-}
-
-void qt_bridge_move(int idx, int gx, int gy, bool have_pos,
-                    int rel_x, int rel_y)
-{
-    struct qt_console *scon = &qt_consoles[idx];
-
-    qt_pointer_locked(scon, -1, false, false, gx, gy, have_pos,
-                      rel_x, rel_y);
-}
-
-void qt_bridge_wheel(int idx, int button, int gx, int gy, bool have_pos)
-{
-    struct qt_console *scon = &qt_consoles[idx];
     QemuConsole *con = scon->con;
-
-    if (button < 0) {
-        return;
-    }
 
     if (have_pos && qemu_input_is_absolute(con)) {
         int sw = surface_width(scon->surface);
@@ -411,6 +472,58 @@ void qt_bridge_wheel(int idx, int button, int gx, int gy, bool have_pos)
 
     qemu_input_queue_btn(con, (InputButton)button, true);
     qemu_input_event_sync();
+}
+
+static void qt_input_deliver(const QtInput *in)
+{
+    struct qt_console *scon = &qt_consoles[in->idx];
+
+    switch (in->type) {
+    case QT_INPUT_KEY:
+        qkbd_state_key_event(scon->kbd, in->code, in->down);
+        break;
+    case QT_INPUT_KEYPAD:
+        /*
+         * Sent with no console, so the event reaches an input handler not
+         * bound to one: the Noah machines bind their USB keyboard to the
+         * console and leave the device keypad unbound (noah_virt.c). Not
+         * through a QKbdState: it forwards only for a graphic console, and
+         * the keycaps always send press/release pairs anyway.
+         */
+        qemu_input_event_send_key_linux(NULL, in->code, in->down);
+        break;
+    case QT_INPUT_BUTTON:
+        qt_pointer_locked(scon, in->code, in->down, true,
+                          in->gx, in->gy, in->have_pos, 0, 0);
+        break;
+    case QT_INPUT_MOVE:
+        qt_pointer_locked(scon, -1, false, false, in->gx, in->gy,
+                          in->have_pos, in->rel_x, in->rel_y);
+        break;
+    case QT_INPUT_WHEEL:
+        qt_wheel_locked(scon, in->code, in->gx, in->gy, in->have_pos);
+        break;
+    case QT_INPUT_SHUTDOWN:
+        shutdown_action = SHUTDOWN_ACTION_POWEROFF;
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+        break;
+    }
+}
+
+static void qt_input_bh_cb(void *opaque)
+{
+    QSIMPLEQ_HEAD(, QtInput) todo = QSIMPLEQ_HEAD_INITIALIZER(todo);
+    QtInput *in;
+
+    qemu_mutex_lock(&qt_input_lock);
+    QSIMPLEQ_CONCAT(&todo, &qt_input_queue);
+    qemu_mutex_unlock(&qt_input_lock);
+
+    while ((in = QSIMPLEQ_FIRST(&todo))) {
+        QSIMPLEQ_REMOVE_HEAD(&todo, next);
+        qt_input_deliver(in);
+        g_free(in);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -433,112 +546,8 @@ bool qt_bridge_window_close_allowed(void)
         qt_consoles[0].opts->window_close;
 }
 
-void qt_bridge_shutdown(void)
-{
-    shutdown_action = SHUTDOWN_ACTION_POWEROFF;
-    qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
-}
-
 /* ------------------------------------------------------------------ */
 /* Display backend registration                                        */
-
-/*
- * Pump Qt events from the QEMU main loop. The main-loop poll notifier
- * runs with the BQL held, so the input handlers invoked by
- * processEvents() already hold the BQL (they must not re-acquire it).
- */
-static Notifier qt_pump_notifier;
-
-static void qt_main_loop_poll(Notifier *n, void *opaque)
-{
-    MainLoopPoll *mlpoll = opaque;
-
-    if (mlpoll->state == MAIN_LOOP_POLL_OK) {
-        qt_bridge_pump();
-    }
-}
-
-#ifdef _WIN32
-/*
- * On Linux, Qt dispatches through GLib, so its event sources wake the
- * QEMU main loop by themselves. On Windows Qt uses its own dispatcher
- * on the thread's message queue, which the main loop does not wait on:
- * window input and repaints would sit there until some unrelated timer
- * or fd ended the poll. This source adds the message queue to the
- * poll; the messages themselves are handled by qt_bridge_pump(), which
- * runs from the poll notifier right after.
- */
-static GPollFD qt_msg_pollfd = {
-    .fd = G_WIN32_MSG_HANDLE,
-    .events = G_IO_IN,
-};
-static GSource *qt_msg_source;
-
-static gboolean qt_msg_prepare(GSource *source, gint *timeout)
-{
-    *timeout = -1;
-    return GetQueueStatus(QS_ALLINPUT) != 0;
-}
-
-static gboolean qt_msg_check(GSource *source)
-{
-    return (qt_msg_pollfd.revents & G_IO_IN) != 0;
-}
-
-static gboolean qt_msg_dispatch(GSource *source, GSourceFunc cb, gpointer op)
-{
-    return G_SOURCE_CONTINUE;
-}
-
-static GSourceFuncs qt_msg_funcs = {
-    .prepare  = qt_msg_prepare,
-    .check    = qt_msg_check,
-    .dispatch = qt_msg_dispatch,
-};
-
-static void qt_msg_source_add(void)
-{
-    qt_msg_source = g_source_new(&qt_msg_funcs, sizeof(GSource));
-    g_source_set_name(qt_msg_source, "qt-win32-messages");
-    g_source_add_poll(qt_msg_source, &qt_msg_pollfd);
-    g_source_attach(qt_msg_source, NULL);
-}
-
-static void qt_msg_source_remove(void)
-{
-    if (qt_msg_source) {
-        g_source_destroy(qt_msg_source);
-        g_source_unref(qt_msg_source);
-        qt_msg_source = NULL;
-    }
-}
-#else
-static void qt_msg_source_add(void)
-{
-}
-
-static void qt_msg_source_remove(void)
-{
-}
-#endif
-
-static void qt_display_cleanup(void)
-{
-    int i;
-
-    qt_msg_source_remove();
-    main_loop_poll_remove_notifier(&qt_pump_notifier);
-    qt_bridge_gui_stop();
-
-    for (i = 0; i < qt_num_outputs; i++) {
-        qkbd_state_free(qt_consoles[i].kbd);
-        qemu_mutex_destroy(&qt_consoles[i].lock);
-        g_free(qt_consoles[i].fb);
-    }
-    g_free(qt_consoles);
-    qt_consoles = NULL;
-    qt_num_outputs = 0;
-}
 
 static void qt_display_early_init(DisplayOptions *o)
 {
@@ -562,9 +571,8 @@ static void qt_display_early_init(DisplayOptions *o)
 /*   M <gx> <gy>         pointer move to guest coordinates              */
 /*   T <gx> <gy> <0|1>   touch press/release at guest coordinates       */
 /*                                                                      */
-/* Dispatch runs on the main loop — the same thread and BQL context as  */
-/* the regular Qt input callbacks, so the bridge functions may be       */
-/* called directly.                                                      */
+/* Served on the main loop; the lines go through the same queue as the   */
+/* window's own input.                                                   */
 
 static int qt_inject_listen_fd = -1;
 static int qt_inject_conn_fd = -1;
@@ -696,7 +704,7 @@ static void qt_display_init(DisplayState *ds, DisplayOptions *o)
     }
 
     /*
-     * Create the Qt application on the main thread; it must exist
+     * Create the Qt application on the initial thread; it must exist
      * before the listeners are registered, because registration posts
      * events to it.
      */
@@ -710,6 +718,14 @@ static void qt_display_init(DisplayState *ds, DisplayOptions *o)
             exit(1);
         }
     }
+
+    qemu_mutex_init(&qt_input_lock);
+    /*
+     * Not in the main AioContext, which device code may poll recursively:
+     * input must not arrive in the middle of a device's operation.
+     */
+    qt_input_bh = aio_bh_new(iohandler_get_aio_context(), qt_input_bh_cb,
+                             NULL);
 
     qt_consoles = g_new0(struct qt_console, qt_num_outputs);
     for (i = 0; i < qt_num_outputs; i++) {
@@ -725,10 +741,9 @@ static void qt_display_init(DisplayState *ds, DisplayOptions *o)
                                        &qt_dcl_ops);
     }
 
-    /* pump Qt events from the main loop (display + input, main thread) */
-    qt_pump_notifier.notify = qt_main_loop_poll;
-    main_loop_poll_add_notifier(&qt_pump_notifier);
-    qt_msg_source_add();
+    /* Qt keeps this thread; the main loop gets its own */
+    qemu_main = qt_bridge_gui_run;
+    qemu_main_exit = qt_bridge_gui_quit;
 
     {
         const char *inject = getenv("QEMU_QT_INJECT");
@@ -736,8 +751,6 @@ static void qt_display_init(DisplayState *ds, DisplayOptions *o)
             qt_inject_start(inject);
         }
     }
-
-    atexit(qt_display_cleanup);
 }
 
 static QemuDisplay qemu_display_qt = {

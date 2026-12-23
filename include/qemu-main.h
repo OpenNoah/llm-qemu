@@ -20,4 +20,12 @@
  */
 extern int (*qemu_main)(void);
 
+/*
+ * Optional companion of qemu_main. Called on the main loop thread when the
+ * main loop has ended and QEMU is cleaned up, instead of exit(@status):
+ * it must make qemu_main return @status, so that the process exits from the
+ * initial thread, where the UI toolkit can be torn down.
+ */
+extern void (*qemu_main_exit)(int status);
+
 #endif /* QEMU_MAIN_H */
