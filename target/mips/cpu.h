@@ -566,6 +566,10 @@ typedef struct MIPSOcteonCryptoState {
     QTree *llm64;
 } MIPSOcteonCryptoState;
 
+/* Ingenic tightly coupled shared memory; physical address = virtual */
+#define JZ_TCSM_BASE    0xF4000000UL
+#define JZ_TCSM_SIZE    0x4000
+
 typedef struct CPUArchState {
     TCState active_tc;
     CPUMIPSFPUContext active_fpu;
@@ -1225,6 +1229,13 @@ typedef struct CPUArchState {
     CPUMIPSTLBContext *tlb;
     qemu_irq irq[8];
     MemoryRegion *itc_tag; /* ITC Configuration Tags */
+    /*
+     * Set by the board: user mode may access the Ingenic TCSM (see
+     * JZ_TCSM_BASE), use CACHE and access CP0 register 16, select 4-7
+     * (performance counters, not implemented). JZ4750 vendor kernels run
+     * programs that open /dev/tcsm in kernel mode for this.
+     */
+    bool jz_user_tcsm;
 
     /* Loongson IOCSR memory */
     struct {

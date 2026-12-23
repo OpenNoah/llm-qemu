@@ -156,3 +156,6 @@ config MAC_PVG_PCI
 
 config JZ4740_IPU
     bool
+
+config JZ4750_MC
+    bool

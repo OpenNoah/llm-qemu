@@ -1483,6 +1483,17 @@ bool check_cp0_enabled(DisasContext *ctx)
     return true;
 }
 
+/* user code that may do what CPUMIPSState.jz_user_tcsm describes */
+static bool jz_user_tcsm_enabled(CPUMIPSState *env, DisasContext *ctx)
+{
+#ifndef CONFIG_USER_ONLY
+    return env->jz_user_tcsm && !(ctx->hflags & MIPS_HFLAG_CP0) &&
+           (ctx->hflags & MIPS_HFLAG_KSU) == MIPS_HFLAG_UM;
+#else
+    return false;
+#endif
+}
+
 void check_cp1_enabled(DisasContext *ctx)
 {
     if (unlikely(!(ctx->hflags & MIPS_HFLAG_FPU))) {
@@ -14446,6 +14457,16 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case OPC_CP0:
+        if (jz_user_tcsm_enabled(env, ctx) && rd == 16 &&
+            (ctx->opcode & 0x7f8) == 0 && (ctx->opcode & 7) >= 4 &&
+            (MASK_CP0(ctx->opcode) == OPC_MFC0 ||
+             MASK_CP0(ctx->opcode) == OPC_MTC0)) {
+            /* performance counters: always 0 */
+            if (MASK_CP0(ctx->opcode) == OPC_MFC0 && rt) {
+                tcg_gen_movi_tl(cpu_gpr[rt], 0);
+            }
+            break;
+        }
         check_cp0_enabled(ctx);
         op1 = MASK_CP0(ctx->opcode);
         switch (op1) {
@@ -14685,6 +14706,10 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
         gen_st_cond(ctx, rt, rs, imm, mo_endian(ctx) | MO_SL, false);
         break;
     case OPC_CACHE:
+        if (jz_user_tcsm_enabled(env, ctx)) {
+            /* Treat as NOP. */
+            break;
+        }
         check_cp0_enabled(ctx);
         check_insn(ctx, ISA_MIPS3 | ISA_MIPS_R1);
         if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {

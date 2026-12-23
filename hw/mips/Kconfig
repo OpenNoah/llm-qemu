@@ -106,6 +106,8 @@ config NOAH_VIRT
     select USB_HID            # the machine creates usb-kbd/usb-tablet itself
     select GOLDFISH_RTC       # RTC: google,goldfish-rtc (mainline rtc-goldfish)
     select JZ4740_IPU         # vendor MPlayer drives the IPU via /dev/mem
+    select JZ4750_MC          # and the motion compensation unit (NP6800+)
+    select UNIMP
     # No fw_cfg/ramfb: the stock ramfb device only gets its etc/ramfb
     # config from firmware (no firmware-less in-tree user), so the machine
     # owns the framebuffer console directly (simple-framebuffer DT node).

@@ -72,7 +72,9 @@
 #include "hw/core/sysbus.h"
 #include "hw/char/serial-mm.h"
 #include "hw/display/jz4740_ipu.h"
+#include "hw/display/jz4750_mc.h"
 #include "hw/mips/mips.h"
+#include "hw/misc/unimp.h"
 #include "hw/rtc/goldfish_rtc.h"
 #include "hw/usb/hcd-ohci.h"
 #include "hw/usb/usb.h"
@@ -98,7 +100,7 @@ DECLARE_INSTANCE_CHECKER(NoahVirtState, NOAH_VIRT, TYPE_NOAH_VIRT)
  * NP1500/NP1501 share panel and RAM (NP1501 differs only in storage —
  * NAND, which the product path does not emulate). NP6800/NP6800+ share
  * the 800x480 RGB565 panel and 64 MiB SDRAM (OpenNoah wiki
- * NP6800+-Hardware.md; the vendor tree is the same for both). NP2150 =
+ * NP6800+-Hardware.md; only the NP6800+ has a touch screen). NP2150 =
  * JZ4740 + 64 MiB + 480x272 panel at 32 bpp. Adding NP7000 etc. = new
  * table entries (panels per the OpenNoah wiki NP*-Hardware pages).
  */
@@ -109,7 +111,7 @@ typedef struct NoahVirtModel {
     uint32_t panel_width;
     uint32_t panel_height;
     pixman_format_code_t panel_format;  /* panel/LCDC pixel format */
-    bool ipu_jz4750;         /* JZ4750-based: JZ4750 IPU register layout */
+    bool jz4750;             /* JZ4750 SoC: IPU register layout, TCSM, MC */
 } NoahVirtModel;
 
 /*
@@ -157,8 +159,8 @@ static const NoahVirtModel noah_virt_models[] = {
         .panel_width  = 800,   /* 800x480 panel, vendor native mode */
         .panel_height = 480,
         .panel_format = PIXMAN_r5g6b5, /* RGB565 per OpenNoah wiki */
-        .ipu_jz4750   = true,  /* JZ4750 SoC; the vendor scaler
-                                * (libAbstractLayer) programs its IPU */
+        .jz4750       = true,  /* the vendor scaler (libAbstractLayer)
+                                * programs its IPU, MPlayer also the MC */
     },
     {
         .name         = "np1380",
@@ -282,6 +284,8 @@ enum {
     NOAH_VIRT_OHCI,
     NOAH_VIRT_VIRTIO,
     NOAH_VIRT_IPU,
+    NOAH_VIRT_VIDEO,
+    NOAH_VIRT_TCSM,
 };
 
 /*
@@ -313,7 +317,23 @@ static const MemMapEntry noah_virt_memmap[] = {
      * larger than that; the page is then left out of the DT memory node.
      */
     [NOAH_VIRT_IPU]    = { 0x13080000, JZ4740_IPU_MMIO_SIZE },
+    /*
+     * JZ4750 only: the video decoding units, which MPlayer maps the same
+     * way (MC, ME, DBLK, IDCT, 64 KiB each), and the TCSM. The TCSM is
+     * accessed at this virtual address; its physical one is our choice.
+     */
+    [NOAH_VIRT_VIDEO]  = { 0x13090000, 0x40000 },
+    [NOAH_VIRT_TCSM]   = { JZ_TCSM_BASE, JZ_TCSM_SIZE },
 };
+
+/* end of the SoC device addresses that start at the IPU and overlay RAM */
+static hwaddr noah_virt_soc_hole_end(const NoahVirtModel *model)
+{
+    const MemMapEntry *last =
+        &noah_virt_memmap[model->jz4750 ? NOAH_VIRT_VIDEO : NOAH_VIRT_IPU];
+
+    return last->base + last->size;
+}
 
 struct NoahVirtState {
     SysBusDevice parent_obj;
@@ -478,14 +498,13 @@ static void noah_virt_create_fdt(NoahVirtState *s, void *fdt)
                             "mti,cpu-interrupt-controller");
     qemu_fdt_setprop_cell(fdt, "/interrupt-controller", "phandle", intc_ph);
 
-    /* memory: full RAM, minus the IPU page if it overlays RAM; the
+    /* memory: full RAM, minus the IPU (and video units) in it; the
      * framebuffer carve-out is reserved below */
     name = g_strdup_printf("/memory@%" HWADDR_PRIx, ram_base);
     qemu_fdt_add_subnode(fdt, name);
     qemu_fdt_setprop_string(fdt, name, "device_type", "memory");
     if (memmap[NOAH_VIRT_IPU].base < ram_base + ms->ram_size) {
-        hwaddr ipu_end = memmap[NOAH_VIRT_IPU].base
-                       + memmap[NOAH_VIRT_IPU].size;
+        hwaddr ipu_end = noah_virt_soc_hole_end(s->model);
 
         if (ipu_end < ram_base + ms->ram_size) {
             qemu_fdt_setprop_sized_cells(fdt, name, "reg",
@@ -581,11 +600,31 @@ static void noah_virt_create_fdt(NoahVirtState *s, void *fdt)
     /* JZ4740 IPU (no interrupt line: its user polls IPU_STATUS) */
     name = g_strdup_printf("/soc/ipu@%" HWADDR_PRIx, memmap[NOAH_VIRT_IPU].base);
     qemu_fdt_add_subnode(fdt, name);
-    qemu_fdt_setprop_string(fdt, name, "compatible", "ingenic,jz4740-ipu");
+    if (s->model->jz4750) {
+        const char compat[] = "ingenic,jz4750-ipu\0ingenic,jz4740-ipu";
+
+        qemu_fdt_setprop(fdt, name, "compatible", compat, sizeof(compat));
+    } else {
+        qemu_fdt_setprop_string(fdt, name, "compatible",
+                                "ingenic,jz4740-ipu");
+    }
     qemu_fdt_setprop_sized_cells(fdt, name, "reg",
                                  1, memmap[NOAH_VIRT_IPU].base,
                                  1, memmap[NOAH_VIRT_IPU].size);
     g_free(name);
+
+    /* tells the guest's /init to provide /dev/tcsm */
+    if (s->model->jz4750) {
+        name = g_strdup_printf("/soc/tcsm@%" HWADDR_PRIx,
+                               memmap[NOAH_VIRT_TCSM].base);
+        qemu_fdt_add_subnode(fdt, name);
+        qemu_fdt_setprop_string(fdt, name, "compatible",
+                                "ingenic,jz4750-tcsm");
+        qemu_fdt_setprop_sized_cells(fdt, name, "reg",
+                                     1, memmap[NOAH_VIRT_TCSM].base,
+                                     1, memmap[NOAH_VIRT_TCSM].size);
+        g_free(name);
+    }
 
     /* virtio-mmio transports: attach guest devices with
      * -device virtio-blk-device / virtio-snd-device / virtio-net-device */
@@ -792,7 +831,7 @@ static void noah_virt_mach_init(MachineState *machine)
         exit(1);
     }
     s->fb_paddr = memmap[NOAH_VIRT_RAM].base + machine->ram_size - s->fb_size;
-    if (s->fb_paddr < memmap[NOAH_VIRT_IPU].base + memmap[NOAH_VIRT_IPU].size &&
+    if (s->fb_paddr < noah_virt_soc_hole_end(s->model) &&
         memmap[NOAH_VIRT_IPU].base < s->fb_paddr + s->fb_size) {
         error_report("noah-virt: framebuffer carve-out overlaps the IPU at "
                      "0x%" HWADDR_PRIx " (use a different -m)",
@@ -840,11 +879,34 @@ static void noah_virt_mach_init(MachineState *machine)
     {
         DeviceState *ipu = qdev_new(TYPE_JZ4740_IPU);
 
-        qdev_prop_set_bit(ipu, "jz4750", s->model->ipu_jz4750);
+        qdev_prop_set_bit(ipu, "jz4750", s->model->jz4750);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(ipu), &error_fatal);
         memory_region_add_subregion_overlap(sys_mem,
                 memmap[NOAH_VIRT_IPU].base,
                 sysbus_mmio_get_region(SYS_BUS_DEVICE(ipu), 0), 1);
+    }
+    if (s->model->jz4750) {
+        const MemMapEntry *video = &memmap[NOAH_VIRT_VIDEO];
+        const MemMapEntry *tcsm = &memmap[NOAH_VIRT_TCSM];
+        MemoryRegion *tcsm_mem = g_new(MemoryRegion, 1);
+        DeviceState *dev_mc = qdev_new(TYPE_JZ4750_MC);
+        DeviceState *unimp = qdev_new(TYPE_UNIMPLEMENTED_DEVICE);
+
+        /* the video units over RAM, the MC over the others */
+        qdev_prop_set_string(unimp, "name", "jz4750-video");
+        qdev_prop_set_uint64(unimp, "size", video->size);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(unimp), &error_fatal);
+        memory_region_add_subregion_overlap(sys_mem, video->base,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(unimp), 0), 1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev_mc), &error_fatal);
+        memory_region_add_subregion_overlap(sys_mem,
+                video->base,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev_mc), 0), 2);
+
+        memory_region_init_ram(tcsm_mem, NULL, "jz4750.tcsm", tcsm->size,
+                               &error_fatal);
+        memory_region_add_subregion(sys_mem, tcsm->base, tcsm_mem);
+        cpu->env.jz_user_tcsm = true;
     }
 
     /* framebuffer console (must come after the RAM mapping) */

@@ -215,6 +215,10 @@ int get_physical_address(CPUMIPSState *env, hwaddr *physical,
         ret = get_segctl_physical_address(env, physical, prot, real_address,
                                           access_type, mmu_idx,
                                           env->CP0_SegCtl0 >> 16, 0x1FFFFFFF);
+    } else if (env->jz_user_tcsm && mmu_idx == MIPS_HFLAG_UM &&
+               (uint32_t)address - JZ_TCSM_BASE < JZ_TCSM_SIZE) {
+        *physical = (uint32_t)address;
+        *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
     } else {
         /*
          * kseg3
