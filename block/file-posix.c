@@ -613,6 +613,150 @@ static QemuOptsList raw_runtime_opts = {
 
 static const char *const mutable_opts[] = { "x-check-cache-dropped", NULL };
 
+#if defined(__SWITCH__) || defined(SWITCH_RAMCACHE_TEST)
+/*
+ * Round 32 — full-file RAM cache for large read-only backing images.
+ *
+ * The NP1501 NAND boot is dominated by Atmosphere-fs IPC round-trips:
+ * UBI attach alone scans 4080 PEBs (strided, one-time reads) at ~127-200
+ * ms per synchronous fs read = ~28 min; the bad-block scan (~7 min) and
+ * UBIFS add more.  The chunked read-ahead further down cut *bytes*
+ * (over-read) but not *round-trips* — random/strided reads are still one
+ * IPC each, so wall-clock didn't move (round 29 verdict).
+ *
+ * Fix: when a large read-only regular file is opened (the 2 GiB
+ * nand_base.raw), bulk-load the whole file into one RAM buffer with a
+ * few large preads, then serve every later read as a memcpy — zero
+ * per-read IPC.  This is the practical equivalent of mmap-ing the image
+ * (Switch/libnx has no file-backed mmap; fs access is IPC-only).
+ *
+ * Round 33: on Switch the round-32 single full-size alloc FAILED — the
+ * applet's malloc window is smaller than 2112 MiB (the heap probe in
+ * nx-libnx.c measures it: fake_heap_start/end + descending malloc
+ * probes; note compat mmap() is memalign() from the SAME heap, so no
+ * allocator bypass exists).  The cache is now a LADDER: try the full
+ * size, then descending 256 MiB prefixes, until one fits; cache that
+ * prefix.  Reads beyond the prefix fall through to the fd (read-ahead
+ * path); the serve hook only RAM-serves reads inside the prefix.
+ * Graceful throughout: no crash, just the slower path if nothing fits.
+ *
+ * Coverage: on Switch preadv is absent (preadv_present=false, no preadv
+ * symbol in the NRO, zero "ra: vector read" in the logs), so EVERY read
+ * funnels through handle_aiocb_rw_linear — one serve hook covers all.
+ */
+#define SWITCH_RAMCACHE_MIN   ((off_t)1536 * 1024 * 1024)  /* >=1.5 GiB: NAND base only */
+#define SWITCH_RAMCACHE_CHUNK ((size_t)32 * 1024 * 1024)   /* bulk-load chunk */
+#define SWITCH_RAMCACHE_STEP  ((off_t)256 * 1024 * 1024)   /* ladder descent step */
+#define SWITCH_RAMCACHE_FLOOR ((off_t)256 * 1024 * 1024)   /* smallest cache worth having */
+
+static struct {
+    int    fd;        /* bound fd (-1 = inactive) */
+    char  *buf;       /* RAM image (size bytes) */
+    off_t  size;      /* cached prefix length == buf size */
+    off_t  file_size; /* backing file size (>= size: partial cache) */
+    bool   active;    /* serving reads from buf */
+} switch_ram = { .fd = -1, .buf = NULL, .size = 0, .file_size = 0,
+                 .active = false };
+
+static unsigned ra_stat_ram;
+/* Verification: reads that reached the cached fd but were NOT served from
+ * RAM (fell through the serve hook) — i.e. the backing file got read again.
+ * For "backing file read exactly once (bulk-load)" these MUST stay 0. */
+static unsigned long long switch_ram_fallthrough;
+static unsigned long long switch_ram_fallthrough_bytes;
+/* Reads NOT served from RAM — hit the disk path (NAND overlay written-clusters/
+ * L2, mmc, or backing fall-through).  `served` vs this = RAM-vs-disk ratio. */
+static unsigned long long switch_ram_disk_reads;
+/* Round 33 (partial cache): cached-fd reads OUTSIDE the cached prefix —
+ * expected disk traffic in prefix mode.  served vs outside = how much of
+ * the NAND the prefix actually covers. */
+static unsigned long long switch_ram_outside;
+static unsigned long long switch_ram_outside_bytes;
+
+static void switch_ramcache_try_load(int fd, off_t size)
+{
+    off_t cand;
+
+    if (switch_ram.active || size < SWITCH_RAMCACHE_MIN) {
+        return;
+    }
+    fprintf(stderr, "ramcache: fd=%d file=%lld MiB - cache ladder starting\n",
+            fd, (long long)(size >> 20));
+    fflush(stderr);
+
+    /* Round 33 ladder: full size first, then descending 256 MiB
+     * prefixes; the first rung that allocates AND bulk-loads wins.
+     * Every rung is logged, so a run that never reaches ACTIVE still
+     * measures the effective heap budget at cache time.  (g_try_malloc,
+     * not _0: the bulk-load overwrites the whole prefix and anything
+     * less than a full prefix is freed.) */
+    for (cand = size; cand >= SWITCH_RAMCACHE_FLOOR;
+         cand -= SWITCH_RAMCACHE_STEP) {
+        char  *buf;
+        off_t  pos = 0;
+        gint64 t0, t1;
+        bool   loaded = false;
+
+        buf = g_try_malloc((size_t)cand);
+        if (buf == NULL) {
+            fprintf(stderr, "ramcache: alloc %lld MiB FAILED - trying smaller\n",
+                    (long long)(cand >> 20));
+            fflush(stderr);
+            continue;
+        }
+
+        /* Bulk-load the prefix in large chunks (few IPC round-trips). */
+        t0 = g_get_monotonic_time();
+        for (;;) {
+            size_t  rem  = (size_t)(cand - pos);
+            size_t  want = rem < SWITCH_RAMCACHE_CHUNK ? rem : SWITCH_RAMCACHE_CHUNK;
+            ssize_t n    = pread(fd, buf + pos, want, pos);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                fprintf(stderr, "ramcache: load pread failed at %lld errno=%d - freeing, next rung\n",
+                        (long long)pos, errno);
+                fflush(stderr);
+                break;
+            }
+            if (n == 0) {
+                break;   /* EOF short of cand */
+            }
+            pos += n;
+        }
+        if (pos == cand) {
+            loaded = true;
+        } else {
+            fprintf(stderr, "ramcache: load %lld/%lld MiB - freeing, next rung\n",
+                    (long long)(pos >> 20), (long long)(cand >> 20));
+            fflush(stderr);
+        }
+
+        if (!loaded) {
+            g_free(buf);
+            continue;
+        }
+        t1 = g_get_monotonic_time();
+
+        switch_ram.buf       = buf;
+        switch_ram.size      = cand;
+        switch_ram.file_size = size;
+        switch_ram.fd        = fd;
+        switch_ram.active    = true;
+        fprintf(stderr, "ramcache: ACTIVE - %lld MiB prefix of %lld MiB resident, bulk-load %lld ms - NAND reads now RAM-speed\n",
+                (long long)(cand >> 20), (long long)(size >> 20),
+                (long long)((t1 - t0) / 1000));
+        fflush(stderr);
+        return;
+    }
+
+    fprintf(stderr, "ramcache: no rung fit/loadable (floor %lld MiB) - falling back to read-ahead\n",
+            (long long)(SWITCH_RAMCACHE_FLOOR >> 20));
+    fflush(stderr);
+}
+#endif /* __SWITCH__ || SWITCH_RAMCACHE_TEST */
+
 static int raw_open_common(BlockDriverState *bs, QDict *options,
                            int bdrv_flags, int open_flags,
                            bool device, Error **errp)
@@ -800,6 +944,15 @@ static int raw_open_common(BlockDriverState *bs, QDict *options,
             goto fail;
         }
     }
+#if defined(__SWITCH__) || defined(SWITCH_RAMCACHE_TEST)
+    /* Round 32 — bulk-load a large read-only backing image (the 2 GiB
+     * NAND base) into RAM on open; reads are then served from memory
+     * (switch_ramcache_try_load).  Allocation/load failure falls back
+     * to the chunked read-ahead — no crash. */
+    if (!device && st.st_size >= SWITCH_RAMCACHE_MIN) {
+        switch_ramcache_try_load(s->fd, st.st_size);
+    }
+#endif
 #ifdef CONFIG_BLKZONED
     /*
      * The kernel page cache does not reliably work for writes to SWR zones
@@ -1747,7 +1900,17 @@ static int handle_aiocb_flush(void *opaque)
 
 #ifdef CONFIG_PREADV
 
+#if defined(SWITCH_RAMCACHE_TEST)
+/* Host test build: force the linear (cached) I/O path.  On Switch preadv is
+ * absent, so every read funnels through handle_aiocb_rw_linear where the RAM
+ * cache serve hook lives.  Disabling preadv here makes the host desktop run
+ * representative AND guarantees no multi-segment read takes the vector path
+ * (handle_aiocb_rw_vector has no cache) and re-reads the backing file — so
+ * "backing file read exactly once" can actually be verified. */
+static bool preadv_present = false;
+#else
 static bool preadv_present = true;
+#endif
 
 static ssize_t
 qemu_preadv(int fd, const struct iovec *iov, int nr_iov, off_t offset)
@@ -1783,6 +1946,20 @@ static ssize_t handle_aiocb_rw_vector(RawPosixAIOData *aiocb)
 {
     ssize_t len;
 
+#ifdef __SWITCH__
+    /* Round-25 diagnostics: multi-segment reads bypass the read-ahead
+     * (handle_aiocb_rw_vector has no cache) — detect if that happens. */
+    if (!(aiocb->aio_type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND))) {
+        static unsigned ra_vec_n;
+        if (ra_vec_n < 5) {
+            ra_vec_n++;
+            fprintf(stderr, "ra: vector read #%u niov=%u nbytes=%zd\n",
+                    ra_vec_n, aiocb->io.niov, aiocb->aio_nbytes);
+            fflush(stderr);
+        }
+    }
+#endif
+
     len = RETRY_ON_EINTR(
         (aiocb->aio_type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND)) ?
             qemu_pwritev(aiocb->aio_fildes,
@@ -1801,6 +1978,126 @@ static ssize_t handle_aiocb_rw_vector(RawPosixAIOData *aiocb)
     return len;
 }
 
+#ifdef __SWITCH__
+/*
+ * Sequential read-ahead for the libnx fs (Switch port).
+ *
+ * Every read()/pread() is one synchronous Atmosphere fs-sysmodule IPC
+ * round-trip — measured at ~200 ms on the NP1501 NAND load (3 MiB in
+ * ~1490 sequential page reads took 5 min 10 s).  Guest NAND loads are
+ * sequential page reads, so serve them from a chunk buffer: one IPC
+ * per 256 KiB chunk instead of one per page (~120x fewer round-trips
+ * for the kernel load).  Single-entry cache keyed by fd; the worst
+ * case (random reads / fd thrash) degrades to one IPC per read —
+ * same as before.  Writes invalidate the entry (chunk may be stale).
+ *
+ * No locking: the only concurrent readers would be the main thread
+ * (blockdev-init canary reads, all during qemu_init) and the vCPU
+ * thread (guest I/O, only after vm_start) — a strict happens-before
+ * via machine start, so the two never overlap.  If block I/O ever
+ * moves to an iothread, this cache needs a lock.
+ */
+#define SWITCH_RA_CHUNK (256 * 1024)
+
+static struct {
+    int fd;
+    off_t base;
+    size_t len;
+    char *buf;
+} switch_ra = { .fd = -1 };
+
+/* Round-25 diagnostics: is the read-ahead actually used, and does it
+ * hit?  Stats line every 256 reads; first 8 fetches logged with their
+ * offsets (sequential => layout good; scattered => qcow2 file layout
+ * is the problem); first 5 VECTOR reads logged (multi-segment reads
+ * bypass the read-ahead entirely). */
+static unsigned ra_stat_reads, ra_stat_hits, ra_stat_misses;
+static unsigned ra_stat_fetches;
+static unsigned ra_stat_narrow;
+
+/* Round-29 adaptive read-ahead.  A miss is "sequential" when the read picks
+ * up exactly where the previous one ended (same fd); those fetch a full
+ * SWITCH_RA_CHUNK so the cache serves the run.  Random misses (NP1501
+ * UBIFS recovery / bad-block scan) fetch only `len` — the fixed 256 KiB
+ * chunk over-read ~60x for 4 KiB page reads and made the Switch boot
+ * bandwidth-bound.  ra_prev_* remember the last read for the next decision. */
+static int ra_prev_fd = -1;
+static off_t ra_prev_end = 0;
+
+static void switch_ra_inval(int fd)
+{
+    if (fd == switch_ra.fd) {
+        g_free(switch_ra.buf);
+        switch_ra.buf = NULL;
+        switch_ra.base = 0;
+        switch_ra.len = 0;
+        switch_ra.fd = -1;
+    }
+}
+
+/* >= 0: served from cache.  -1: miss. */
+static ssize_t switch_ra_serve(int fd, off_t off, size_t len, char *buf)
+{
+    if (fd != switch_ra.fd || !switch_ra.buf || len > switch_ra.len ||
+        off < switch_ra.base ||
+        (size_t)(off - switch_ra.base) > switch_ra.len - len) {
+        return -1;
+    }
+    memcpy(buf, switch_ra.buf + (off - switch_ra.base), len);
+    return (ssize_t)len;
+}
+
+/* Fetch at least `len` bytes at off — preferring a full SWITCH_RA_CHUNK
+ * in one syscall — and cache what we got for sequential follow-ups.
+ * Returns bytes served (>= 0, short at EOF) or -errno.  Mirrors the
+ * short-read/EINTR semantics of the original loop below. */
+static ssize_t switch_ra_fetch(int fd, off_t off, size_t len, char *buf,
+                               bool sequential)
+{
+    size_t want;
+    if (sequential) {
+        want = len < (size_t)SWITCH_RA_CHUNK
+             ? (size_t)SWITCH_RA_CHUNK : len;
+    } else {
+        want = len;    /* random access: no read-ahead over-read */
+    }
+    char *cbuf = g_malloc(want ? want : 1);
+    ssize_t total = 0;
+
+    while ((size_t)total < want) {
+        ssize_t n = pread(fd, cbuf + total, want - (size_t)total,
+                          off + total);
+        if (n < 0) {
+            if (errno == EINTR && total > 0) {
+                break;    /* partial success, stop on interrupt */
+            }
+            if (n < 0) {
+                g_free(cbuf);
+                return -errno;
+            }
+        }
+        if (n == 0) {
+            break;        /* EOF */
+        }
+        total += n;
+    }
+
+    memcpy(buf, cbuf, total < (ssize_t)len ? (size_t)total : len);
+    g_free(switch_ra.buf);
+    switch_ra.buf = cbuf;
+    switch_ra.fd = fd;
+    switch_ra.base = off;
+    switch_ra.len = (size_t)total;
+    if (ra_stat_fetches < 8) {
+        fprintf(stderr, "ra: fetch#%u fd=%d off=%#llx want=%zu got=%zd\n",
+                ra_stat_fetches + 1, fd, (unsigned long long)off, len, total);
+        fflush(stderr);
+    }
+    ra_stat_fetches++;
+    return total < (ssize_t)len ? total : (ssize_t)len;
+}
+#endif /* __SWITCH__ */
+
 /*
  * Read/writes the data to/from a given linear buffer.
  *
@@ -1811,6 +2108,91 @@ static ssize_t handle_aiocb_rw_linear(RawPosixAIOData *aiocb, char *buf)
 {
     ssize_t offset = 0;
     ssize_t len;
+
+#if defined(__SWITCH__) || defined(SWITCH_RAMCACHE_TEST)
+    /* Round 32 — serve reads from the full RAM cache (zero IPC).  Checked
+     * ahead of the read-ahead so reads of the cached base image never touch
+     * the fd.  On Switch preadv is absent, so every read reaches this path. */
+    if (!(aiocb->aio_type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND)) &&
+        switch_ram.active && switch_ram.fd == aiocb->aio_fildes &&
+        aiocb->aio_offset >= 0 &&
+        (off_t)aiocb->aio_offset + (off_t)aiocb->aio_nbytes <= switch_ram.size) {
+        memcpy(buf, switch_ram.buf + aiocb->aio_offset, aiocb->aio_nbytes);
+        if ((++ra_stat_ram & 0x3FF) == 0) {
+            fprintf(stderr, "ramcache: served %u reads from RAM (fallthrough %llu, outside %llu, disk %llu)\n",
+                    ra_stat_ram, switch_ram_fallthrough, switch_ram_outside,
+                    switch_ram_disk_reads);
+            fflush(stderr);
+        }
+        return aiocb->aio_nbytes;
+    }
+    /* Verification: a read that reached the cached fd but was NOT served from
+     * RAM (fell through the hook above — e.g. offset+len past EOF).  For the
+     * cached prefix to be read exactly ONCE (the bulk-load), this MUST stay 0:
+     * every in-prefix cached-fd read should be a memcpy above.  Any count
+     * here = the backing file is being read more than once.  In partial
+     * (prefix) mode, reads BEYOND the prefix are expected disk traffic and
+     * are counted separately (outside) instead. */
+    if (switch_ram.active && aiocb->aio_fildes == switch_ram.fd &&
+        !(aiocb->aio_type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND))) {
+        if (aiocb->aio_offset >= 0 &&
+            (off_t)aiocb->aio_offset + (off_t)aiocb->aio_nbytes <= switch_ram.size) {
+            switch_ram_fallthrough++;
+            switch_ram_fallthrough_bytes += aiocb->aio_nbytes;
+            if (switch_ram_fallthrough <= 8) {
+                fprintf(stderr, "ramcache: FALLTHROUGH #%llu cached-fd read off=%lld len=%llu - backing file read MORE than once!\n",
+                        switch_ram_fallthrough, (long long)aiocb->aio_offset, (unsigned long long)aiocb->aio_nbytes);
+                fflush(stderr);
+            }
+        } else {
+            switch_ram_outside++;
+            switch_ram_outside_bytes += aiocb->aio_nbytes;
+        }
+    }
+    /* Total reads NOT served from RAM — these hit the disk path (NAND overlay
+     * written-clusters/L2, mmc, or backing fall-through).  On the host test
+     * build (no read-ahead) this is the true disk-read count; the `served` vs
+     * `disk` ratio answers "does every access still read from disk?" */
+    if (!(aiocb->aio_type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND))) {
+        switch_ram_disk_reads++;
+    }
+#endif
+
+#ifdef __SWITCH__
+    if (aiocb->aio_type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND)) {
+        switch_ra_inval(aiocb->aio_fildes);
+    } else {
+        ssize_t served;
+        bool sequential;
+
+        ra_stat_reads++;
+        sequential = aiocb->aio_fildes == ra_prev_fd &&
+                     aiocb->aio_offset == ra_prev_end;
+        ra_prev_fd = aiocb->aio_fildes;
+        ra_prev_end = aiocb->aio_offset + aiocb->aio_nbytes;
+        served = switch_ra_serve(aiocb->aio_fildes,
+                                 aiocb->aio_offset,
+                                 aiocb->aio_nbytes, buf);
+        if (served < 0) {
+            ra_stat_misses++;
+            if (!sequential) {
+                ra_stat_narrow++;
+            }
+            served = switch_ra_fetch(aiocb->aio_fildes, aiocb->aio_offset,
+                                     aiocb->aio_nbytes, buf, sequential);
+        } else {
+            ra_stat_hits++;
+        }
+        if ((ra_stat_reads & 0xFF) == 0) {
+            fprintf(stderr,
+                    "ra: stats reads=%u hits=%u misses=%u fetches=%u narrow=%u\n",
+                    ra_stat_reads, ra_stat_hits, ra_stat_misses,
+                    ra_stat_fetches, ra_stat_narrow);
+            fflush(stderr);
+        }
+        return served;
+    }
+#endif
 
     while (offset < aiocb->aio_nbytes) {
         if (aiocb->aio_type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND)) {
@@ -2653,6 +3035,20 @@ static int coroutine_fn GRAPH_RDLOCK
 raw_co_preadv(BlockDriverState *bs, int64_t offset, int64_t bytes,
               QEMUIOVector *qiov, BdrvRequestFlags flags)
 {
+#ifdef __SWITCH__
+    /* One-shot milestone for hardware crash triage (see switch/):
+     * proves the block layer is reached at runtime. */
+    {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            fprintf(stderr,
+                    "block: first co_preadv off=%" PRId64 " bytes=%" PRId64 "\n",
+                    offset, bytes);
+            fflush(stderr);
+        }
+    }
+#endif
     return raw_co_prw(bs, &offset, bytes, qiov, QEMU_AIO_READ, flags);
 }
 

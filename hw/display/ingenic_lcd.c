@@ -227,6 +227,23 @@ static void ingenic_lcd_update_display(void *opaque)
     dma[0].bpp = 0;
     dma[1].bpp = 0;
 
+#ifdef __SWITCH__
+    {
+        /* Display-chain probe: is the refresh timer running, is the
+         * guest programming LCDC DMA descriptors? */
+        static unsigned lcd_tick_n;
+        lcd_tick_n++;
+        if (lcd_tick_n <= 30 || (lcd_tick_n & 0xFFF) == 0) {
+            fprintf(stderr, "lcd: tick#%u mode=%d desc0=%#x/%#x"
+                            " desc1=%#x/%#x\n",
+                    lcd_tick_n, (int)s->mode,
+                    (unsigned)s->desc[0].lcdda, (unsigned)s->desc[0].lcdsa,
+                    (unsigned)s->desc[1].lcdda, (unsigned)s->desc[1].lcdsa);
+            fflush(stderr);
+        }
+    }
+#endif
+
     // uint32_t src_bpp = 0;
     switch (s->mode) {
     case 4555:
@@ -342,6 +359,17 @@ static void ingenic_lcd_update_display(void *opaque)
             memcpy(sh + (size_t)y0 * dst_stride,
                    dst + (size_t)y0 * dst_stride,
                    (size_t)(y1 - y0 + 1) * dst_stride);
+#ifdef __SWITCH__
+            {
+                static unsigned lcd_upd_n;
+                lcd_upd_n++;
+                if (lcd_upd_n <= 30 || (lcd_upd_n & 0xFFF) == 0) {
+                    fprintf(stderr, "lcd: upd#%u rows %d..%d of %d\n",
+                            lcd_upd_n, y0, y1, (int)s->yres);
+                    fflush(stderr);
+                }
+            }
+#endif
             dpy_gfx_update(s->con, 0, y0, s->xres, y1 - y0 + 1);
         }
     }

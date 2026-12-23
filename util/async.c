@@ -695,6 +695,18 @@ void aio_co_wake(Coroutine *co)
 
 void aio_co_enter(AioContext *ctx, Coroutine *co)
 {
+#ifdef __SWITCH__
+    {
+        static int ace_n;
+        ace_n++;
+        if (ace_n <= 16 || !ctx) {
+            fprintf(stderr, "aio: co_enter #%d ctx=%p co=%p cur=%p\n",
+                    ace_n, (void *)ctx, (void *)co,
+                    (void *)qemu_get_current_aio_context());
+            fflush(stderr);
+        }
+    }
+#endif
     if (ctx != qemu_get_current_aio_context()) {
         aio_co_schedule(ctx, co);
         return;

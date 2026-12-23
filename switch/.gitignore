@@ -1,0 +1,8 @@
+tools/
+*.nro
+*.nacp
+*.elf
+*.a
+*.o
+
+DEBUG-NOTES.md

@@ -183,6 +183,11 @@ static void *rr_cpu_thread_fn(void *arg)
     CPUState *cpu = arg;
 
     assert(tcg_enabled());
+#ifdef __SWITCH__
+    fprintf(stderr, "vcpu: rr thread entered @%lldms\n",
+            (long long)(qemu_clock_get_ns(QEMU_CLOCK_HOST) / 1000000));
+    fflush(stderr);
+#endif
     rcu_register_thread();
     force_rcu.notify = rr_force_rcu;
     rcu_add_force_rcu_notifier(&force_rcu);
@@ -278,15 +283,55 @@ static void *rr_cpu_thread_fn(void *arg)
             if (cpu_can_run(cpu)) {
                 int r;
 
+#ifdef __SWITCH__
+                {
+                    static int vcpu_probe_iters;
+                    vcpu_probe_iters++;
+                    if (vcpu_probe_iters <= 3 ||
+                        (vcpu_probe_iters & 0xFFF) == 0) {
+                        fprintf(stderr, "vcpu: exec probe %d @%lldms\n",
+                                vcpu_probe_iters,
+                                (long long)(qemu_clock_get_ns(
+                                    QEMU_CLOCK_HOST) / 1000000));
+                        fflush(stderr);
+                    }
+                }
+#endif
                 bql_unlock();
                 if (icount_enabled()) {
                     icount_prepare_for_run(cpu, cpu_budget);
                 }
                 r = tcg_cpu_exec(cpu);
+#ifdef __SWITCH__
+                {
+                    static int vcpu_exec_n;
+                    vcpu_exec_n++;
+                    if (vcpu_exec_n <= 16 || (vcpu_exec_n & 0xFF) == 0) {
+                        fprintf(stderr, "vcpu: exec#%d r=%d @%lldms\n",
+                                vcpu_exec_n, r,
+                                (long long)(qemu_clock_get_ns(
+                                    QEMU_CLOCK_HOST) / 1000000));
+                        fflush(stderr);
+                    }
+                }
+#endif
                 if (icount_enabled()) {
                     icount_process_data(cpu);
                 }
                 bql_lock();
+#ifdef __SWITCH__
+                {
+                    static int vcpu_bql_n;
+                    vcpu_bql_n++;
+                    if (vcpu_bql_n <= 16 || (vcpu_bql_n & 0xFF) == 0) {
+                        fprintf(stderr, "vcpu: bql-reacq #%d @%lldms\n",
+                                vcpu_bql_n,
+                                (long long)(qemu_clock_get_ns(
+                                    QEMU_CLOCK_HOST) / 1000000));
+                        fflush(stderr);
+                    }
+                }
+#endif
 
                 if (r == EXCP_DEBUG) {
                     cpu_handle_guest_debug(cpu);
@@ -329,6 +374,10 @@ void rr_start_vcpu_thread(CPUState *cpu)
 
         /* share a single thread for all cpus with TCG */
         snprintf(thread_name, VCPU_THREAD_NAME_SIZE, "ALL CPUs/TCG");
+#ifdef __SWITCH__
+        fprintf(stderr, "vcpu: creating '%s' thread\n", thread_name);
+        fflush(stderr);
+#endif
         qemu_thread_create(cpu->thread, thread_name,
                            rr_cpu_thread_fn,
                            cpu, QEMU_THREAD_JOINABLE);

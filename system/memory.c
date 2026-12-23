@@ -1477,6 +1477,18 @@ MemTxResult memory_region_dispatch_read(MemoryRegion *mr,
                                            mr->alias_offset + addr,
                                            pval, op, attrs);
     }
+#ifdef SWITCH_DEBUG_PROBES
+    {
+        static unsigned mmio_rd_n;
+        mmio_rd_n++;
+        if (mmio_rd_n <= 128 || (mmio_rd_n & 0x3FF) == 0) {
+            fprintf(stderr, "mmio: R #%u pa=%#llx sz=%u mr=%s\n",
+                    mmio_rd_n, (unsigned long long)addr, size,
+                    memory_region_name(mr));
+            fflush(stderr);
+        }
+    }
+#endif
     if (!memory_region_access_valid(mr, addr, size, false, attrs)) {
         *pval = unassigned_mem_read(mr, addr, size);
         return MEMTX_DECODE_ERROR;
@@ -1526,6 +1538,18 @@ MemTxResult memory_region_dispatch_write(MemoryRegion *mr,
                                             mr->alias_offset + addr,
                                             data, op, attrs);
     }
+#ifdef SWITCH_DEBUG_PROBES
+    {
+        static unsigned mmio_wr_n;
+        mmio_wr_n++;
+        if (mmio_wr_n <= 128 || (mmio_wr_n & 0x3FF) == 0) {
+            fprintf(stderr, "mmio: W #%u pa=%#llx sz=%u mr=%s\n",
+                    mmio_wr_n, (unsigned long long)addr, size,
+                    memory_region_name(mr));
+            fflush(stderr);
+        }
+    }
+#endif
     if (!memory_region_access_valid(mr, addr, size, true, attrs)) {
         unassigned_mem_write(mr, addr, data, size);
         return MEMTX_DECODE_ERROR;

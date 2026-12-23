@@ -794,6 +794,7 @@ void qemu_free_stack(void *stack, size_t sz)
  * which is not as easy as overwriting a pointer in memory.
  */
 QEMU_DISABLE_CFI
+#ifndef __SWITCH__
 void sigaction_invoke(struct sigaction *action,
                       struct qemu_signalfd_siginfo *info)
 {
@@ -824,6 +825,7 @@ void sigaction_invoke(struct sigaction *action,
     }
     action->sa_sigaction(info->ssi_signo, &si, NULL);
 }
+#endif /* !__SWITCH__ — newlib's siginfo_t lacks the signalfd fields */
 
 size_t qemu_get_host_physmem(void)
 {

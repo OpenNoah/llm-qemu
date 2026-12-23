@@ -2680,6 +2680,17 @@ static void qemu_maybe_daemonize(const char *pid_file)
     }
 }
 
+#ifdef __SWITCH__
+/*
+ * Crash-phase logging for the Switch homebrew app: the app redirects
+ * stderr to a log file on the SD card before calling qemu_init, so
+ * these milestones localize a crash inside qemu_init. No-op elsewhere.
+ */
+#define VL_LOG(...)  do { fprintf(stderr, __VA_ARGS__); fflush(stderr); } while (0)
+#else
+#define VL_LOG(...)  ((void)0)
+#endif
+
 static void qemu_init_displays(void)
 {
     DisplayState *ds;
@@ -2804,8 +2815,11 @@ void qmp_x_exit_preconfig(Error **errp)
         return;
     }
 
+    VL_LOG("vl: board init begin\n");
     qemu_init_board();
+    VL_LOG("vl: board init done\n");
     qemu_create_cli_devices();
+    VL_LOG("vl: cli devices done\n");
     if (!qemu_machine_creation_done(errp)) {
         return;
     }
@@ -2833,7 +2847,9 @@ void qmp_x_exit_preconfig(Error **errp)
             }
         }
     } else if (autostart) {
+        VL_LOG("vl: cont begin\n");
         qmp_cont(NULL);
+        VL_LOG("vl: cont done\n");
     }
 }
 
@@ -2890,7 +2906,9 @@ void qemu_init(int argc, char **argv)
     module_init_info(qemu_modinfo);
     module_allow_arch(target_name());
 
+    VL_LOG("vl: subsystems begin\n");
     qemu_init_subsystems();
+    VL_LOG("vl: subsystems done\n");
 
     /* first pass of option parsing */
     optind = 1;
@@ -3724,6 +3742,7 @@ void qemu_init(int argc, char **argv)
      * Best done right after the loop.  Do not insert code here!
      */
     loc_set_none();
+    VL_LOG("vl: options parsed\n");
 
     qemu_validate_options(machine_opts_dict);
     qemu_process_sugar_options();
@@ -3733,6 +3752,7 @@ void qemu_init(int argc, char **argv)
      * before daemonizing.
      */
     qemu_process_early_options();
+    VL_LOG("vl: early options done\n");
 
     qemu_process_help_options();
     qemu_maybe_daemonize(pid_file);
@@ -3749,8 +3769,11 @@ void qemu_init(int argc, char **argv)
         exit(1);
     }
     trace_init_file();
+    VL_LOG("vl: trace done\n");
 
+    VL_LOG("vl: main_loop begin\n");
     qemu_init_main_loop(&error_fatal);
+    VL_LOG("vl: main_loop done\n");
     cpu_timers_init();
 
     user_register_global_props();
@@ -3761,7 +3784,9 @@ void qemu_init(int argc, char **argv)
     /* Transfer QemuOpts options into machine options */
     parse_memory_options();
 
+    VL_LOG("vl: create_machine begin\n");
     qemu_create_machine(machine_opts_dict);
+    VL_LOG("vl: create_machine done\n");
 
     /*
      * Load incoming CPR state before any devices are created, because it
@@ -3772,9 +3797,11 @@ void qemu_init(int argc, char **argv)
     suspend_mux_open();
 
     qemu_disable_default_devices();
+    VL_LOG("vl: display+devices begin\n");
     qemu_setup_display();
     qemu_create_default_devices();
     qemu_create_early_backends();
+    VL_LOG("vl: display+devices done\n");
 
     qemu_apply_legacy_machine_options(machine_opts_dict);
     qemu_apply_machine_options(machine_opts_dict);
@@ -3785,7 +3812,9 @@ void qemu_init(int argc, char **argv)
      * Note: uses machine properties such as kernel-irqchip, must run
      * after qemu_apply_machine_options.
      */
+    VL_LOG("vl: accelerators begin\n");
     configure_accelerators(argv[0]);
+    VL_LOG("vl: accelerators done\n");
     phase_advance(PHASE_ACCEL_CREATED);
 
     /*
@@ -3815,14 +3844,18 @@ void qemu_init(int argc, char **argv)
      * check against compatibilities on the backend memories (e.g. postcopy
      * over memory-backend-file objects).
      */
+    VL_LOG("vl: late_backends begin\n");
     qemu_create_late_backends();
+    VL_LOG("vl: late_backends done\n");
     phase_advance(PHASE_LATE_BACKENDS_CREATED);
 
     /*
      * Note: creates a QOM object, must run only after global and
      * compat properties have been set up.
      */
+    VL_LOG("vl: migration_object begin\n");
     migration_object_init();
+    VL_LOG("vl: migration_object done\n");
 
     /* parse features once if machine provides default cpu_type */
     current_machine->cpu_type = machine_default_cpu_type(current_machine);
@@ -3842,12 +3875,17 @@ void qemu_init(int argc, char **argv)
     }
 
     if (!preconfig_requested) {
+        VL_LOG("vl: exit_preconfig begin\n");
         qmp_x_exit_preconfig(&error_fatal);
+        VL_LOG("vl: exit_preconfig done\n");
     }
+    VL_LOG("vl: init_displays begin\n");
     qemu_init_displays();
+    VL_LOG("vl: init_displays done\n");
     accel_setup_post(current_machine);
     if (migrate_mode() != MIG_MODE_CPR_EXEC) {
         os_setup_post();
     }
+    VL_LOG("vl: qemu_init done\n");
     resume_mux_open();
 }

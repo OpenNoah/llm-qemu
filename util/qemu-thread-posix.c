@@ -395,6 +395,17 @@ static void *qemu_thread_start(void *args)
     g_free(qemu_thread_args->name);
     g_free(qemu_thread_args);
 
+#ifdef __SWITCH__
+    /*
+     * Give this thread its own TLS block (the [tpidrro_el0 + 504]
+     * slot that libnx's __aarch64_read_tp returns) before anything
+     * touches a __thread variable.  The kernel-created entry path
+     * (libnx _EntryWrap + newlib) contains no TLS accesses of its
+     * own, so this is the latest safe point.  See os-switch.c.
+     */
+    nx_tls_init_current_thread();
+#endif
+
     /*
      * GCC 11 with glibc 2.17 on PowerPC reports
      *

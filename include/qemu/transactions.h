@@ -39,7 +39,11 @@
 #ifndef QEMU_TRANSACTIONS_H
 #define QEMU_TRANSACTIONS_H
 
+#ifndef __SWITCH__
+/* The Switch (libnx) target has no dlfcn/gmodule; this header uses no
+ * GModule types, the include is vestigial. */
 #include <gmodule.h>
+#endif
 
 typedef struct TransactionActionDrv {
     void (*abort)(void *opaque);

@@ -676,6 +676,29 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
     ERRP_GUARD();
     int prot, flags;
 
+#ifdef __SWITCH__
+    {
+        /*
+         * Horizon JIT buffer (libnx jit.h): jitCreate reserves the
+         * region and hands back RW + RX aliases of the same pages;
+         * tcg_splitwx_diff wires QEMU's split-W^X machinery to them
+         * (emit via RW, execute via RX).  W^X transitions happen in
+         * qemu_thread_jit_write/execute around every phase.
+         */
+        void *rw_addr;
+        uintptr_t rx_diff;
+
+        if (nx_jit_alloc_code_buffer(size, &rw_addr, &rx_diff) == 0) {
+            region.start_aligned = rw_addr;
+            region.total_size = size;
+            tcg_splitwx_diff = rx_diff;
+            return PROT_READ | PROT_WRITE;
+        }
+        error_setg(errp, "jitCreate failed for %zu bytes", size);
+        return -1;
+    }
+#endif
+
     if (splitwx) {
         prot = alloc_code_gen_buffer_splitwx(size, errp);
         if (prot >= 0) {

@@ -376,17 +376,31 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     CPUState *cpu = env_cpu(env);
     TranslationBlock *tb;
 
-    /*
-     * By definition we've just finished a TB, so I/O is OK.
-     * Avoid the possibility of calling cpu_io_recompile() if
-     * a page table walk triggered by tb_lookup() calling
-     * probe_access_internal() happens to touch an MMIO device.
-     * The next TB, if we chain to it, will clear the flag again.
-     */
+#ifdef __SWITCH__
+    {
+        static int hlp_n;
+        if (hlp_n++ < 6) {
+            fprintf(stderr, "helper: enter #%d env=%p cpu=%p\n",
+                    hlp_n, (void *)env, (void *)cpu);
+            fflush(stderr);
+        }
+    }
+#endif
     cpu->neg.can_do_io = true;
 
     TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
     s.cflags = curr_cflags(cpu);
+
+#ifdef __SWITCH__
+    {
+        static int hlp_s_n;
+        if (hlp_s_n++ < 6) {
+            fprintf(stderr, "helper: state pc=%#x cflags=%#x\n",
+                    (unsigned)s.pc, (unsigned)s.cflags);
+            fflush(stderr);
+        }
+    }
+#endif
 
     if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
         cpu_loop_exit(cpu);
@@ -394,6 +408,16 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 
     tb = tb_lookup(cpu, s);
     if (tb == NULL) {
+#ifdef __SWITCH__
+        {
+            static int hlp_e_n;
+            if (hlp_e_n++ < 6) {
+                fprintf(stderr, "helper: -> epilogue %p\n",
+                        (void *)tcg_code_gen_epilogue);
+                fflush(stderr);
+            }
+        }
+#endif
         return tcg_code_gen_epilogue;
     }
 
@@ -435,6 +459,26 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
         log_cpu_exec(log_pc(cpu, itb), cpu, itb);
     }
 
+#ifdef __SWITCH__
+    {
+        /* Crash #7: find whether TB#1 takes the icount/kick exit path
+         * (tbexec: pre ... high=-1) or reaches the helper, and what it
+         * returns (tbexec: post). */
+        static int tbe_pre_n;
+        if (tbe_pre_n++ < 6) {
+            fprintf(stderr,
+                    "tbexec: pre #%d itb=%p pc=%#x high=%d can_do=%d"
+                    " epi=%p tce=%p wxdiff=%#lx\n",
+                    tbe_pre_n, (void *)itb, (unsigned)log_pc(cpu, itb),
+                    (int)cpu->neg.icount_decr.u16.high,
+                    (int)cpu->neg.can_do_io,
+                    (void *)tcg_code_gen_epilogue,
+                    (void *)tcg_qemu_tb_exec,
+                    (unsigned long)tcg_splitwx_diff);
+            fflush(stderr);
+        }
+    }
+#endif
     qemu_thread_jit_execute();
     ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
     cpu->neg.can_do_io = true;
@@ -450,6 +494,17 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
     last_tb = tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
     *tb_exit = ret & TB_EXIT_MASK;
 
+#ifdef __SWITCH__
+    {
+        static int tbe_post_n;
+        if (tbe_post_n++ < 6) {
+            fprintf(stderr, "tbexec: post ret=%#lx last_tb=%p tb_exit=%d\n",
+                    (unsigned long)ret, (void *)last_tb, *tb_exit);
+            fflush(stderr);
+        }
+    }
+#endif
+
     trace_exec_tb_exit(last_tb, *tb_exit);
 
     if (*tb_exit > TB_EXIT_IDX1) {
@@ -460,6 +515,11 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
         CPUClass *cc = cpu->cc;
         const TCGCPUOps *tcg_ops = cc->tcg_ops;
 
+#ifdef SWITCH_DEBUG_PROBES
+        fprintf(stderr, "tbexec: restore-pc enter tb_exit=%d last_tb=%p\n",
+                *tb_exit, (void *)last_tb);
+        fflush(stderr);
+#endif
         if (tcg_ops->synchronize_from_tb) {
             tcg_ops->synchronize_from_tb(cpu, last_tb);
         } else {
@@ -467,6 +527,10 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
             assert(cc->set_pc);
             cc->set_pc(cpu, last_tb->pc);
         }
+#ifdef SWITCH_DEBUG_PROBES
+        fprintf(stderr, "tbexec: restore-pc done\n");
+        fflush(stderr);
+#endif
         if (qemu_loglevel_mask(CPU_LOG_EXEC)) {
             vaddr pc = log_pc(cpu, last_tb);
             if (qemu_log_in_addr_range(pc)) {
@@ -996,7 +1060,52 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 tb_add_jump(last_tb, tb_exit, tb);
             }
 
+#ifdef SWITCH_DEBUG_PROBES
+            {
+                static unsigned long cel_n;
+                cel_n++;
+                if (cel_n <= 64 || (cel_n & 0xFFF) == 0) {
+                    fprintf(stderr, "cpuexec: loop#%lu pc=%#x @%lldms\n",
+                            cel_n, (unsigned)s.pc,
+                            (long long)(qemu_clock_get_ns(
+                                QEMU_CLOCK_HOST) / 1000000));
+                    fflush(stderr);
+                }
+                if (cel_n <= 64) {
+                    /* Dump the generated HOST code of the first TBs so a
+                     * miscompiled TB can be disassembled offline even if
+                     * the process dies inside it. */
+                    size_t csz = tb->tc.size;
+                    size_t n = csz < 256 ? csz : 256;
+                    const uint8_t *code = (const uint8_t *)tb->tc.ptr;
+                    fprintf(stderr, "cpuexec: code#%lu hsz=%zu:", cel_n, csz);
+                    for (size_t k = 0; k < n; k++) {
+                        fprintf(stderr, "%02x", code[k]);
+                    }
+                    fprintf(stderr, " @%lldms\n",
+                            (long long)(qemu_clock_get_ns(
+                                QEMU_CLOCK_HOST) / 1000000));
+                    fflush(stderr);
+                }
+            }
+#endif
             cpu_loop_exec_tb(cpu, tb, s.pc, &last_tb, &tb_exit);
+#ifdef SWITCH_DEBUG_PROBES
+            {
+                static unsigned long cex_n;
+                cex_n++;
+                if (cex_n <= 64 || (cex_n & 0xFFF) == 0) {
+                    fprintf(stderr,
+                            "cpuexec: done#%lu pc=%#x tb_exit=%d next=%#x"
+                            " @%lldms\n",
+                            cex_n, (unsigned)s.pc, tb_exit,
+                            tb ? (unsigned)tb->pc : 0u,
+                            (long long)(qemu_clock_get_ns(
+                                QEMU_CLOCK_HOST) / 1000000));
+                    fflush(stderr);
+                }
+            }
+#endif
 
             /* Try to align the host and virtual clocks
                if the guest is in advance */
