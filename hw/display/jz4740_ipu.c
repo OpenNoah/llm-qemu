@@ -211,16 +211,47 @@ static void jz4740_ipu_identity_taps(int in_len, int out_len, IPUTap *taps)
     }
 }
 
-static inline uint8_t jz4740_ipu_blend(int a, int b, int w)
-{
-    int v = (a * w + b * (W_ONE - w) + W_ONE / 2) / W_ONE;
-
-    return MIN(MAX(v, 0), 255);
-}
-
 static inline int jz4740_ipu_clamp8(int v)
 {
     return MIN(MAX(v, 0), 255);
+}
+
+static inline uint8_t jz4740_ipu_blend(int a, int b, int w)
+{
+    /* w can exceed W_ONE with the JZ4740's 8-bit weights */
+    return jz4740_ipu_clamp8((a * w + b * (W_ONE - w) + W_ONE / 2) >> 9);
+}
+
+/* horizontal pass over the lines of a plane subsampled by @sub */
+static void jz4740_ipu_hscale(uint8_t *dst, const uint8_t *src, int in_len,
+                              int sub, int rows, const IPUTap *taps,
+                              int out_len)
+{
+    int width = DIV_ROUND_UP(in_len, sub);
+    g_autofree int *a = g_new(int, out_len), *b = g_new(int, out_len);
+
+    for (int x = 0; x < out_len; x++) {
+        a[x] = MIN(taps[x].idx / sub, width - 1);
+        b[x] = MIN(MIN(taps[x].idx + 1, in_len - 1) / sub, width - 1);
+    }
+    for (int y = 0; y < rows; y++, src += width, dst += out_len) {
+        for (int x = 0; x < out_len; x++) {
+            dst[x] = jz4740_ipu_blend(src[a[x]], src[b[x]], taps[x].w);
+        }
+    }
+}
+
+/* vertical pass: the blend of lines @a and @b, in @buf if not just @a */
+static const uint8_t *jz4740_ipu_vscale(uint8_t *buf, const uint8_t *a,
+                                        const uint8_t *b, int w, int len)
+{
+    if (w == W_ONE || a == b) {
+        return a;
+    }
+    for (int x = 0; x < len; x++) {
+        buf[x] = jz4740_ipu_blend(a[x], b[x], w);
+    }
+    return buf;
 }
 
 /* read @rows lines of @width bytes, @stride apart, from guest memory */
@@ -253,8 +284,9 @@ static void jz4740_ipu_run(JZ4740IPUState *s, const IPUFrame *f)
     int obpp = f->out_fmt == OUT_RGB888 ? 4 : 2;
     int c0 = s->csc_coef[0], c1 = s->csc_coef[1], c2 = s->csc_coef[2];
     int c3 = s->csc_coef[3], c4 = s->csc_coef[4];
+    int ty[256], trv[256], tgu[256], tgv[256], tbu[256];
     const uint8_t *ord;
-    uint8_t *py, *pu, *pv, *hy, *hu, *hv, *line;
+    uint8_t *py, *pu, *pv, *hy, *hu, *hv, *vbuf, *line;
     IPUTap *ht, *vt;
 
     if (f->out_fmt == OUT_YUV422) {
@@ -301,78 +333,85 @@ static void jz4740_ipu_run(JZ4740IPUState *s, const IPUFrame *f)
     pu = jz4740_ipu_read_plane(s->u_addr, cw, ch, f->us);
     pv = jz4740_ipu_read_plane(s->v_addr, cw, ch, f->vs);
 
-    /* horizontal pass at luma resolution, for every source line */
+    /* horizontal pass, for every source line of each plane */
     hy = g_malloc((size_t)ow * ih);
-    hu = g_malloc((size_t)ow * ih);
-    hv = g_malloc((size_t)ow * ih);
-    for (int y = 0; y < ih; y++) {
-        const uint8_t *ry = py + (size_t)y * iw;
-        const uint8_t *ru = pu + (size_t)MIN(y / sy, ch - 1) * cw;
-        const uint8_t *rv = pv + (size_t)MIN(y / sy, ch - 1) * cw;
+    hu = g_malloc((size_t)ow * ch);
+    hv = g_malloc((size_t)ow * ch);
+    jz4740_ipu_hscale(hy, py, iw, 1, ih, ht, ow);
+    jz4740_ipu_hscale(hu, pu, iw, sx, ch, ht, ow);
+    jz4740_ipu_hscale(hv, pv, iw, sx, ch, ht, ow);
 
-        for (int x = 0; x < ow; x++) {
-            int a = ht[x].idx, b = MIN(a + 1, iw - 1), w = ht[x].w;
-            int ca = MIN(a / sx, cw - 1), cb = MIN(b / sx, cw - 1);
-            size_t o = (size_t)y * ow + x;
-
-            hy[o] = jz4740_ipu_blend(ry[a], ry[b], w);
-            hu[o] = jz4740_ipu_blend(ru[ca], ru[cb], w);
-            hv[o] = jz4740_ipu_blend(rv[ca], rv[cb], w);
+    if (f->csc) {
+        for (int i = 0; i < 256; i++) {
+            ty[i] = c0 * (i - f->luma_of) + 512;
+            trv[i] = c1 * (i - f->chroma_of);
+            tgu[i] = c2 * (i - f->chroma_of);
+            tgv[i] = c3 * (i - f->chroma_of);
+            tbu[i] = c4 * (i - f->chroma_of);
         }
     }
 
     /* vertical pass, CSC and output */
     line = g_malloc((size_t)ow * obpp);
+    vbuf = g_malloc((size_t)ow * 6);
     for (int y = 0; y < oh; y++) {
         int a = vt[y].idx, b = MIN(a + 1, ih - 1), w = vt[y].w;
-        const uint8_t *ya = hy + (size_t)a * ow, *yb = hy + (size_t)b * ow;
-        const uint8_t *ua = hu + (size_t)a * ow, *ub = hu + (size_t)b * ow;
-        const uint8_t *va = hv + (size_t)a * ow, *vb = hv + (size_t)b * ow;
+        size_t ca = (size_t)MIN(a / sy, ch - 1) * ow;
+        size_t cb = (size_t)MIN(b / sy, ch - 1) * ow;
+        /* the output components, and those in the high, middle, low field */
+        const uint8_t *c[3];
+        const uint8_t *hi, *mid, *lo;
 
-        for (int x = 0; x < ow; x++) {
-            int p0 = jz4740_ipu_blend(ya[x], yb[x], w);
-            int p1 = jz4740_ipu_blend(ua[x], ub[x], w);
-            int p2 = jz4740_ipu_blend(va[x], vb[x], w);
-            int c[3], hi, mid, lo;
+        c[0] = jz4740_ipu_vscale(vbuf, hy + (size_t)a * ow,
+                                 hy + (size_t)b * ow, w, ow);
+        c[1] = jz4740_ipu_vscale(vbuf + ow, hu + ca, hu + cb, w, ow);
+        c[2] = jz4740_ipu_vscale(vbuf + ow * 2, hv + ca, hv + cb, w, ow);
 
-            if (f->csc) {
-                int yy = p0 - f->luma_of;
-                int u = p1 - f->chroma_of;
-                int v = p2 - f->chroma_of;
+        if (f->csc) {
+            uint8_t *rr = vbuf + ow * 3, *rg = rr + ow, *rb = rg + ow;
 
-                c[0] = jz4740_ipu_clamp8((c0 * yy + c1 * v + 512) >> 10);
-                c[1] = jz4740_ipu_clamp8((c0 * yy - c2 * u - c3 * v + 512)
-                                         >> 10);
-                c[2] = jz4740_ipu_clamp8((c0 * yy + c4 * u + 512) >> 10);
-            } else {
-                c[0] = p0;
-                c[1] = p1;
-                c[2] = p2;
+            for (int x = 0; x < ow; x++) {
+                int yy = ty[c[0][x]], u = c[1][x], v = c[2][x];
+
+                rr[x] = jz4740_ipu_clamp8((yy + trv[v]) >> 10);
+                rg[x] = jz4740_ipu_clamp8((yy - tgu[u] - tgv[v]) >> 10);
+                rb[x] = jz4740_ipu_clamp8((yy + tbu[u]) >> 10);
             }
-            hi = c[ord[0]];
-            mid = c[ord[1]];
-            lo = c[ord[2]];
+            c[0] = rr;
+            c[1] = rg;
+            c[2] = rb;
+        }
+        hi = c[ord[0]];
+        mid = c[ord[1]];
+        lo = c[ord[2]];
 
-            switch (f->out_fmt) {
-            case OUT_RGB888:
-                stl_le_p(line + x * 4, ((hi << 16) | (mid << 8) | lo)
-                                       << (f->rgb888_hi ? 8 : 0));
-                break;
-            case OUT_RGB565:
-                stw_le_p(line + x * 2,
-                         ((hi >> 3) << 11) | ((mid >> 2) << 5) | (lo >> 3));
-                break;
-            default:
-                stw_le_p(line + x * 2,
-                         ((hi >> 3) << 10) | ((mid >> 3) << 5) | (lo >> 3));
-                break;
+        switch (f->out_fmt) {
+        case OUT_RGB888:
+            for (int x = 0; x < ow; x++) {
+                uint32_t rgb = (hi[x] << 16) | (mid[x] << 8) | lo[x];
+
+                stl_le_p(line + x * 4, rgb << (f->rgb888_hi ? 8 : 0));
             }
+            break;
+        case OUT_RGB565:
+            for (int x = 0; x < ow; x++) {
+                stw_le_p(line + x * 2, ((hi[x] >> 3) << 11) |
+                                       ((mid[x] >> 2) << 5) | (lo[x] >> 3));
+            }
+            break;
+        default:
+            for (int x = 0; x < ow; x++) {
+                stw_le_p(line + x * 2, ((hi[x] >> 3) << 10) |
+                                       ((mid[x] >> 3) << 5) | (lo[x] >> 3));
+            }
+            break;
         }
         address_space_write(&address_space_memory,
                             s->out_addr + (hwaddr)y * f->os,
                             MEMTXATTRS_UNSPECIFIED, line, (hwaddr)ow * obpp);
     }
 
+    g_free(vbuf);
     g_free(line);
     g_free(hy);
     g_free(hu);
