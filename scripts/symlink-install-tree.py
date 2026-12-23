@@ -5,6 +5,7 @@ import errno
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -29,8 +30,14 @@ for source, dest in json.loads(out).items():
         os.symlink(source, bundle_dest)
     except BaseException as e:
         if not isinstance(e, OSError) or e.errno != errno.EEXIST:
-            if os.name == 'nt':
-                print('Please enable Developer Mode to support soft link '
-                      'without Administrator permission')
+            if getattr(e, 'winerror', None) == 1314:
+                # ERROR_PRIVILEGE_NOT_HELD: symlinks need Developer Mode or
+                # Administrator. Copy the data files instead; files that
+                # the build has yet to produce are not needed in the bundle.
+                if os.path.isfile(source):
+                    shutil.copy2(source, bundle_dest)
+                elif os.path.isdir(source):
+                    shutil.copytree(source, bundle_dest, dirs_exist_ok=True)
+                continue
             print(f'error making symbolic link {dest}', file=sys.stderr)
             raise e
