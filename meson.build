@@ -1974,7 +1974,10 @@ if get_option('qt').auto() or have_system
     # The Qt backend is C++, but its objects reach the emulator through
     # the (static) source sets, so meson does not add the C++ standard
     # library to the link line on its own.
-    emulator_link_args += ['-lstdc++']
+    # (Clang toolchains such as LLVM-MinGW use libc++.)
+    qt_libcxx = cxx.compiles('#include <version>\n#ifndef _LIBCPP_VERSION\n#error\n#endif\n',
+                             name: 'C++ standard library is libc++')
+    emulator_link_args += [qt_libcxx ? '-lc++' : '-lstdc++']
   endif
 endif
 
@@ -4458,7 +4461,7 @@ foreach target : target_dirs
       'sources': [main_rs, files('system/main.c')],
       'dependencies': [sdl, target_stubs],
     }]
-    if host_os == 'windows' and (sdl.found() or gtk.found())
+    if host_os == 'windows' and (sdl.found() or gtk.found() or qt.found())
       execs += [{
         'name': 'qemu-system-' + target_name + 'w',
         'win_subsystem': 'windows',
