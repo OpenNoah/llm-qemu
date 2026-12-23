@@ -74,4 +74,6 @@ as on the real device. Check the round trip in the guest: start
 `cat /dev/input/event0 > /tmp/ev.bin`, inject `P <qcode> 1` / `P <qcode> 0` on
 the `QEMU_QT_INJECT` socket, and decode with `od -d`. Some Linux keycodes don't
 survive QEMU's USB HID keyboard. `KEY_SCALE` has no QKeyCode, and `kp_comma`
-arrives as `KEY_RIGHTMETA`. Leave such keys out instead of faking them.
+arrives as `KEY_RIGHTMETA`. Such a key needs a free function key and a keymap
+change in the guest kernel (`EVIOCSKEYCODE`), which the noah-qpe `/init` does
+for the NP2150's volume keys (F11/F12). Otherwise leave it out.

@@ -4,11 +4,10 @@
     "Keycodes from the vendor kernel's I2C ScanKBD 8x8 matrix table and the",
     "vendor libqte keyM table (Linux keycode -> Qt key): 目录 KEY_F1 (Qt Menu),",
     "帮助 KEY_VOLUMEUP (Qt Help), 输入法 KEY_F2, 发音 KEY_F5, ▲/▼ PgUp/PgDn,",
-    "the ,\" key KEY_APOSTROPHE. The bottom-edge volume rocker (KEY_SCALE /",
-    "KEY_KPCOMMA, Qt F31/F32) has no keycap: neither code survives noah-virt's",
-    "usb-kbd keypad (KEY_SCALE has no QKeyCode, kp_comma arrives as",
-    "KEY_RIGHTMETA). The I2C scan chip is not modelled in the full-sim machine",
-    "yet."
+    "the ,\" key KEY_APOSTROPHE. The volume key on the bottom edge reports",
+    "KEY_SCALE (+) / KEY_KPCOMMA (-), which the usb-kbd keypad cannot send:",
+    "the noah-qpe /init maps F12 / F11 to them in the guest kernel. The I2C",
+    "scan chip is not modelled in the full-sim machine yet."
   ],
   "name": "NP2150",
   "screen": [480, 272],
@@ -85,6 +84,12 @@
         ], "spacing": 4 }
       ], "spacing": 4 },
       "stretch"
-    ] }
+    ] },
+    { "hbox": [
+      "stretch",
+      { "key": "f11", "label": "音量 −", "size": [56, 20] },
+      { "key": "f12", "label": "音量 +", "size": [56, 20] },
+      { "spacer": [48, 1] }
+    ], "spacing": 4 }
   ] }
 }
