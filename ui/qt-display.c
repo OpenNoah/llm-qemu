@@ -31,19 +31,20 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qapi/qapi-types-ui.h"
+#include "qapi/qapi-visit-sockets.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/sockets.h"
 #include "system/runstate.h"
 #include "system/runstate-action.h"
 #include "system/system.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "ui/kbd-state.h"
-
-#include <sys/socket.h>
-#include <sys/un.h>
 
 #include "qt-bridge.h"
 
@@ -464,9 +465,13 @@ static void qt_display_early_init(DisplayOptions *o)
 }
 
 /* ------------------------------------------------------------------ */
-/* Bridge: debug input injection socket (QEMU_QT_INJECT=<path>)         */
+/* Bridge: debug input injection socket (QEMU_QT_INJECT=<address>)      */
 /*                                                                      */
-/* Debug-only: a unix socket with a line protocol so host-side tooling  */
+/* <address> is "tcp:host:port", "unix:path", or a bare unix socket     */
+/* path (TCP is the convenient one on Windows, where few client tools   */
+/* speak AF_UNIX).                                                      */
+/*                                                                      */
+/* Debug-only: a socket with a line protocol so host-side tooling       */
 /* can inject touch and keyboard input without going through the host   */
 /* pointer/keyboard plumbing (flaky under an active RDP session, and    */
 /* coordinate-mapping through it is guesswork):                         */
@@ -482,7 +487,6 @@ static void qt_display_early_init(DisplayOptions *o)
 
 static int qt_inject_listen_fd = -1;
 static int qt_inject_conn_fd = -1;
-static guint qt_inject_watch = 0;
 static char qt_inject_buf[512];
 static size_t qt_inject_len = 0;
 
@@ -516,28 +520,30 @@ static void qt_inject_line(char *line)
     }
 }
 
-static gboolean qt_inject_io(GIOChannel *ch, GIOCondition cond, gpointer op)
+static void qt_inject_close(void)
+{
+    if (qt_inject_conn_fd >= 0) {
+        qemu_set_fd_handler(qt_inject_conn_fd, NULL, NULL, NULL);
+        close(qt_inject_conn_fd);
+        qt_inject_conn_fd = -1;
+    }
+    qt_inject_len = 0;
+}
+
+static void qt_inject_read(void *opaque)
 {
     char rd[256];
     ssize_t n;
     char *nl;
 
-    (void)op;
-    if (cond & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) {
-        goto close;
+    n = recv(qt_inject_conn_fd, rd, sizeof(rd), 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                  errno == EINTR)) {
+        return;
     }
-    /*
-     * Plain read(): g_io_channel_read_chars() returns a GIOStatus, not
-     * a byte count, so every read looked like 1 byte and no line ever
-     * completed (the channel's UTF-8 buffering also held the data).
-     */
-    n = read(g_io_channel_unix_get_fd(ch), rd, sizeof(rd));
-    fprintf(stderr, "QTINJDBG: io n=%zd\n", n);
-    if (n < 0) {
-        goto close;
-    }
-    if (n == 0) {
-        goto close;
+    if (n <= 0) {
+        qt_inject_close();
+        return;
     }
     if (qt_inject_len + (size_t)n >= sizeof(qt_inject_buf)) {
         qt_inject_len = 0;
@@ -552,73 +558,48 @@ static gboolean qt_inject_io(GIOChannel *ch, GIOCondition cond, gpointer op)
         qt_inject_len -= (size_t)(nl + 1 - qt_inject_buf);
         memmove(qt_inject_buf, nl + 1, qt_inject_len + 1);
     }
-    return TRUE;
-
-close:
-    if (qt_inject_watch) {
-        g_source_remove(qt_inject_watch);
-        qt_inject_watch = 0;
-    }
-    if (qt_inject_conn_fd >= 0) {
-        close(qt_inject_conn_fd);
-        qt_inject_conn_fd = -1;
-    }
-    qt_inject_len = 0;
-    return FALSE;
 }
 
-static gboolean qt_inject_accept(GIOChannel *src, GIOCondition cond, gpointer op)
+static void qt_inject_accept(void *opaque)
 {
-    int fd;
+    int fd = qemu_accept(qt_inject_listen_fd, NULL, NULL);
 
-    (void)cond;
-    (void)op;
-    fprintf(stderr, "QTINJDBG: accept cond=%d\n", cond);
-    fd = accept(qt_inject_listen_fd, NULL, NULL);
     if (fd < 0) {
-        return TRUE;
-    }
-    if (qt_inject_watch) {
-        g_source_remove(qt_inject_watch);
-    }
-    if (qt_inject_conn_fd >= 0) {
-        close(qt_inject_conn_fd);
-    }
-    qt_inject_conn_fd = fd;
-    qt_inject_len = 0;
-    qt_inject_watch = g_io_add_watch(g_io_channel_unix_new(fd),
-                                     G_IO_IN | G_IO_HUP | G_IO_ERR,
-                                     qt_inject_io, NULL);
-    return TRUE;
-}
-
-static void qt_inject_start(const char *path)
-{
-    struct sockaddr_un addr;
-    int fd;
-
-    fprintf(stderr, "QTINJDBG: start path=%s\n", path);
-
-    fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-        error_report("qt: inject socket: %s", g_strerror(errno));
         return;
     }
-    unlink(path);
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    g_strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
-        listen(fd, 4) < 0) {
-        error_report("qt: inject socket bind/listen: %s",
-                     g_strerror(errno));
+    if (!qemu_set_blocking(fd, false, NULL)) {
         close(fd);
         return;
     }
+    /* one client at a time: a new one replaces the old */
+    qt_inject_close();
+    qt_inject_conn_fd = fd;
+    qemu_set_fd_handler(fd, qt_inject_read, NULL, NULL);
+}
+
+static void qt_inject_start(const char *str)
+{
+    g_autoptr(SocketAddress) addr = NULL;
+    g_autofree char *full = NULL;
+    Error *err = NULL;
+    int fd;
+
+    if (!strstart(str, "tcp:", NULL) && !strstart(str, "unix:", NULL)) {
+        full = g_strdup_printf("unix:%s", str);
+        str = full;
+    }
+    addr = socket_parse(str, &err);
+    if (!addr) {
+        error_reportf_err(err, "qt: inject socket: ");
+        return;
+    }
+    fd = socket_listen(addr, 4, &err);
+    if (fd < 0) {
+        error_reportf_err(err, "qt: inject socket: ");
+        return;
+    }
     qt_inject_listen_fd = fd;
-    g_io_add_watch(g_io_channel_unix_new(fd), G_IO_IN, qt_inject_accept,
-                   NULL);
-    fprintf(stderr, "QTINJDBG: listening fd=%d\n", fd);
+    qemu_set_fd_handler(fd, qt_inject_accept, NULL, NULL);
 }
 
 static void qt_display_init(DisplayState *ds, DisplayOptions *o)
